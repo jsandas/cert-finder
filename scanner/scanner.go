@@ -25,6 +25,7 @@ type Scanner struct {
 	IncludeStatusData bool
 	HTTPClient        *http.Client
 	Timeout           time.Duration
+	RootCAs           *x509.CertPool
 	Version           string
 	Cipher            string
 	Certificates      []CertificateInfo // All certificates found in file/folder
@@ -50,6 +51,16 @@ func (ci *CertificateInfo) Process(
 	client *http.Client,
 	timeout time.Duration,
 ) error {
+	opts := CheckOptions{
+		IncludeStatusData: includeStatusData,
+		HTTPClient:        client,
+		Timeout:           timeout,
+	}
+
+	return ci.processWithOptions(ctx, opts)
+}
+
+func (ci *CertificateInfo) processWithOptions(ctx context.Context, opts CheckOptions) error {
 	ci.Issuer = ci.Certificate.Issuer.CommonName
 	ci.Subject = ci.Certificate.Subject.CommonName
 	ci.NotBefore = ci.Certificate.NotBefore
@@ -62,13 +73,6 @@ func (ci *CertificateInfo) Process(
 	}
 
 	ci.Fingerprint = hash
-
-	opts := CheckOptions{
-		IncludeStatusData: includeStatusData,
-		HTTPClient:        client,
-		Timeout:           timeout,
-	}
-
 	ci.Status = CheckCertStatus(ctx, ci.Certificate, opts)
 
 	return nil
@@ -160,7 +164,13 @@ func (s *Scanner) CheckHost(ctx context.Context) error {
 		Certificate: state.PeerCertificates[0],
 	}
 
-	err = s.EntityCertificate.Process(ctx, s.IncludeStatusData, s.HTTPClient, s.Timeout)
+	err = s.EntityCertificate.processWithOptions(ctx, CheckOptions{
+		IncludeStatusData: s.IncludeStatusData,
+		HTTPClient:        s.HTTPClient,
+		Timeout:           s.Timeout,
+		RootCAs:           s.RootCAs,
+		Intermediates:     buildIntermediatePool(state.PeerCertificates, 0),
+	})
 	if err != nil {
 		return fmt.Errorf("failed to process certificate: %v", err)
 	}
@@ -172,12 +182,18 @@ func (s *Scanner) CheckHost(ctx context.Context) error {
 
 	s.EntityCertificate.Fingerprint = hash
 
-	for _, cert := range state.PeerCertificates[1:] {
+	for i, cert := range state.PeerCertificates[1:] {
 		chainCert := CertificateInfo{
 			Certificate: cert,
 		}
 
-		err := chainCert.Process(ctx, s.IncludeStatusData, s.HTTPClient, s.Timeout)
+		err := chainCert.processWithOptions(ctx, CheckOptions{
+			IncludeStatusData: s.IncludeStatusData,
+			HTTPClient:        s.HTTPClient,
+			Timeout:           s.Timeout,
+			RootCAs:           s.RootCAs,
+			Intermediates:     buildIntermediatePool(state.PeerCertificates, i+1),
+		})
 		if err != nil {
 			return fmt.Errorf("failed to process chain certificate: %v", err)
 		}
@@ -226,12 +242,18 @@ func (s *Scanner) CheckPath(ctx context.Context) error {
 // them to the scanner's certificate list. Extracted to reduce complexity of
 // CheckPath and make per-file error handling clearer.
 func (s *Scanner) processCertFile(ctx context.Context, filePath string, certs []*x509.Certificate) {
-	for _, cert := range certs {
+	for i, cert := range certs {
 		certInfo := CertificateInfo{
 			Certificate: cert,
 		}
 
-		err := certInfo.Process(ctx, s.IncludeStatusData, s.HTTPClient, s.Timeout)
+		err := certInfo.processWithOptions(ctx, CheckOptions{
+			IncludeStatusData: s.IncludeStatusData,
+			HTTPClient:        s.HTTPClient,
+			Timeout:           s.Timeout,
+			RootCAs:           s.RootCAs,
+			Intermediates:     buildIntermediatePool(certs, i),
+		})
 		if err != nil {
 			log.Printf("Failed to process certificate in file %s: %v", filePath, err)
 			continue
@@ -241,6 +263,31 @@ func (s *Scanner) processCertFile(ctx context.Context, filePath string, certs []
 	}
 
 	log.Printf("Parsed certificates from file %s", filePath)
+}
+
+func buildIntermediatePool(certs []*x509.Certificate, excludeIdx int) *x509.CertPool {
+	if len(certs) <= 1 {
+		return nil
+	}
+
+	pool := x509.NewCertPool()
+	added := false
+
+	for i, cert := range certs {
+		if i == excludeIdx || cert == nil {
+			continue
+		}
+
+		pool.AddCert(cert)
+
+		added = true
+	}
+
+	if !added {
+		return nil
+	}
+
+	return pool
 }
 
 func certificateSha256(cert *x509.Certificate) (string, error) {

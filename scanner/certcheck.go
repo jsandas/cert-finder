@@ -12,7 +12,10 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ocsp"
@@ -32,8 +35,18 @@ const (
 )
 
 var (
-	lookupIPAddr       = net.DefaultResolver.LookupIPAddr
-	oidPKCS7SignedData = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 2}
+	lookupIPAddr              = net.DefaultResolver.LookupIPAddr
+	oidPKCS7SignedData        = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 2}
+	fallbackSystemRootsOnce   sync.Once
+	cachedFallbackSystemRoots *x509.CertPool
+	fallbackSystemRoots       = getFallbackSystemRoots
+	systemRootPEMFiles        = []string{
+		"/etc/ssl/cert.pem",                                 // macOS, Alpine Linux
+		"/etc/ssl/certs/ca-certificates.crt",                // Debian/Ubuntu/Gentoo
+		"/etc/pki/tls/certs/ca-bundle.crt",                  // Amazon Linux, AWS Lambda, Fedora, RHEL
+		"/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // CentOS, RHEL, Amazon Linux 2023
+		"/etc/ssl/ca-bundle.pem",                            // OpenSUSE
+	}
 )
 
 type pkcs7ContentInfo struct {
@@ -63,10 +76,14 @@ type CertStatus struct {
 // Timeout specifies the per-request timeout applied to each individual outbound
 // HTTP attempt (including DNS resolution, round-trip, and body read).
 // To bound the overall duration of CheckCertStatus, pass a context with a deadline.
+// When RootCAs is nil, the host or OS system trust store is used if an issuer
+// certificate must be resolved for OCSP without an AIA CA Issuers URL.
 type CheckOptions struct {
 	IncludeStatusData bool
 	HTTPClient        *http.Client
 	Timeout           time.Duration
+	RootCAs           *x509.CertPool
+	Intermediates     *x509.CertPool
 }
 
 func withRequestTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
@@ -649,6 +666,94 @@ func encodeDERLength(length int) []byte {
 	return out
 }
 
+func isSelfSigned(cert *x509.Certificate) bool {
+	return len(cert.Raw) > 0 && len(cert.RawIssuer) > 0 &&
+		bytes.Equal(cert.RawIssuer, cert.RawSubject) &&
+		cert.CheckSignatureFrom(cert) == nil
+}
+
+func findIssuerFromTrustStore(cert *x509.Certificate, opts CheckOptions) *x509.Certificate {
+	if cert == nil || len(cert.Raw) == 0 || isSelfSigned(cert) {
+		return nil
+	}
+
+	issuer := verifyAndSelectIssuer(cert, opts.RootCAs, opts.Intermediates)
+	if issuer != nil || opts.RootCAs != nil {
+		return issuer
+	}
+
+	// On macOS, cert.Verify with nil Roots uses SecPolicyCreateSSL, which rejects
+	// some valid CA or long-lived certificates; fall back to on-disk PEM bundles.
+	roots := fallbackSystemRoots()
+	if roots == nil {
+		return nil
+	}
+
+	return verifyAndSelectIssuer(cert, roots, opts.Intermediates)
+}
+
+func verifyAndSelectIssuer(cert *x509.Certificate, roots, intermediates *x509.CertPool) *x509.Certificate {
+	chains, err := cert.Verify(x509.VerifyOptions{
+		Roots:         roots,
+		Intermediates: intermediates,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+	})
+	if err != nil {
+		return nil
+	}
+
+	return selectIssuerFromChains(cert, chains)
+}
+
+func getFallbackSystemRoots() *x509.CertPool {
+	fallbackSystemRootsOnce.Do(func() {
+		files := systemRootPEMFiles
+		if envFile := os.Getenv("SSL_CERT_FILE"); envFile != "" {
+			files = []string{envFile}
+		}
+
+		cachedFallbackSystemRoots = loadRootPEMPool(files)
+	})
+
+	return cachedFallbackSystemRoots
+}
+
+func loadRootPEMPool(files []string) *x509.CertPool {
+	for _, path := range files {
+		data, err := os.ReadFile(filepath.Clean(path)) // #nosec G703 Path is a hardcoded system bundle or SSL_CERT_FILE.
+		if err != nil {
+			continue
+		}
+
+		pool := x509.NewCertPool()
+		if pool.AppendCertsFromPEM(data) {
+			return pool
+		}
+	}
+
+	return nil
+}
+
+func selectIssuerFromChains(cert *x509.Certificate, chains [][]*x509.Certificate) *x509.Certificate {
+	var candidates []*x509.Certificate
+
+	for _, chain := range chains {
+		if len(chain) >= 2 && !bytes.Equal(chain[1].Raw, cert.Raw) {
+			candidates = append(candidates, chain[1])
+		}
+	}
+
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	if issuer := findIssuerCert(cert, candidates); issuer != nil {
+		return issuer
+	}
+
+	return candidates[0]
+}
+
 // CheckCertStatus checks Validity and both OCSP and CRL status of a certificate.
 func CheckCertStatus(ctx context.Context, cert *x509.Certificate, opts CheckOptions) *CertStatus {
 	status := &CertStatus{
@@ -672,34 +777,43 @@ func CheckCertStatus(ctx context.Context, cert *x509.Certificate, opts CheckOpti
 		return status
 	}
 
-	// Get issuer certificate.
-	issuerCert, err := getIssuerCertWithTimeout(ctx, opts.HTTPClient, cert, opts.Timeout)
-	if err != nil {
-		status.IsValid = false
-		status.Errors = append(status.Errors, fmt.Sprintf("%s: %v", certUnreachable, err))
-		status.CRLStatus = certNoAIA
+	checkOCSPStatus(ctx, cert, status, opts)
 
-		return status
-	}
-
-	// No AIA URLs (e.g., self-signed root CA): cannot check OCSP without an issuer,
-	// but still check CRL distribution points if present.
-	if issuerCert == nil {
-		status.OCSPStatus = certNoAIA
-	} else {
-		err = checkOCSP(ctx, cert, issuerCert, status, opts)
-		if err != nil {
-			status.Errors = append(status.Errors, fmt.Sprintf("%s : %v", certUnreachableOCSP, err))
-		}
-	}
-
-	// Check CRL status.
-	err = checkCRL(ctx, cert, status, opts)
+	// Check CRL status independently of AIA issuer retrieval.
+	err := checkCRL(ctx, cert, status, opts)
 	if err != nil {
 		status.Errors = append(status.Errors, fmt.Sprintf("%s : %v", certUnreachableCRL, err))
 	}
 
 	return status
+}
+
+func checkOCSPStatus(ctx context.Context, cert *x509.Certificate, status *CertStatus, opts CheckOptions) {
+	issuerCert, err := getIssuerCertWithTimeout(ctx, opts.HTTPClient, cert, opts.Timeout)
+	if err != nil {
+		status.IsValid = false
+		status.Errors = append(status.Errors, fmt.Sprintf("%s: %v", certUnreachable, err))
+
+		return
+	}
+
+	if issuerCert == nil {
+		if len(cert.OCSPServer) == 0 {
+			status.OCSPStatus = certNoAIA
+			return
+		}
+
+		issuerCert = findIssuerFromTrustStore(cert, opts)
+		if issuerCert == nil {
+			status.OCSPStatus = certNoIssuer
+			return
+		}
+	}
+
+	err = checkOCSP(ctx, cert, issuerCert, status, opts)
+	if err != nil {
+		status.Errors = append(status.Errors, fmt.Sprintf("%s : %v", certUnreachableOCSP, err))
+	}
 }
 
 // processOCSPResponse updates the certificate status based on the OCSP response.
@@ -842,7 +956,7 @@ func updateCRLStatus(cert *x509.Certificate, crl *x509.RevocationList, status *C
 func checkCRL(ctx context.Context, cert *x509.Certificate, status *CertStatus, opts CheckOptions) error {
 	// Skip if no CRL endpoints defined
 	if len(cert.CRLDistributionPoints) == 0 {
-		status.CRLStatus = certNoAIA
+		status.CRLStatus = certNoCRL
 		return nil
 	}
 

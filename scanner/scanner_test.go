@@ -10,6 +10,8 @@ import (
 	"crypto/x509/pkix"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"github.com/jsandas/starttls-go/starttls"
+	"golang.org/x/crypto/ocsp"
 )
 
 func TestNewScanner(t *testing.T) {
@@ -700,5 +703,165 @@ func TestScanner_CheckHost_DefaultHandshakeTimeout(t *testing.T) {
 	err = s.CheckHost(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "failed to connect") {
 		t.Fatalf("Expected failed to connect error, got %v", err)
+	}
+}
+
+// TestCertificateInfo_Process verifies the exported Process method populates metadata and status.
+func TestCertificateInfo_Process(t *testing.T) {
+	caCert, _, _ := createSignedTestCert(t, &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Process Test CA"},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}, nil, nil)
+
+	info := CertificateInfo{Certificate: caCert}
+
+	err := info.Process(context.Background(), false, http.DefaultClient, time.Second)
+	if err != nil {
+		t.Fatalf("Process failed: %v", err)
+	}
+
+	if info.Subject != "Process Test CA" {
+		t.Errorf("Subject = %q, want %q", info.Subject, "Process Test CA")
+	}
+
+	if info.Fingerprint == "" {
+		t.Error("Expected Fingerprint to be populated")
+	}
+
+	if info.Status == nil || info.Status.CRLStatus != certNoCRL {
+		t.Errorf("Expected CRLStatus=%q, got status %+v", certNoCRL, info.Status)
+	}
+}
+
+// TestBuildIntermediatePool verifies edge cases for buildIntermediatePool.
+func TestBuildIntermediatePool(t *testing.T) {
+	caCert, _, _ := createSignedTestCert(t, &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Pool Test CA"},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}, nil, nil)
+
+	if pool := buildIntermediatePool(nil, 0); pool != nil {
+		t.Error("Expected nil pool for nil slice")
+	}
+
+	if pool := buildIntermediatePool([]*x509.Certificate{caCert}, 0); pool != nil {
+		t.Error("Expected nil pool for single cert slice")
+	}
+
+	if pool := buildIntermediatePool([]*x509.Certificate{caCert, nil}, 0); pool != nil {
+		t.Error("Expected nil pool when all other entries are nil")
+	}
+
+	pool := buildIntermediatePool([]*x509.Certificate{caCert, caCert}, 0)
+	if pool == nil {
+		t.Fatal("Expected non-nil pool for multi-cert slice")
+	}
+}
+
+// TestScanner_CheckHost_TrustStoreOCSP verifies CheckHost passes RootCAs and peer intermediates
+// so a leaf with only an OCSP URI in AIA can verify OCSP without CA Issuers.
+func TestScanner_CheckHost_TrustStoreOCSP(t *testing.T) {
+	rootCert, rootKey, _ := createSignedTestCert(t, &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Host Test Root CA"},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		SubjectKeyId:          []byte{7, 8, 9},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}, nil, nil)
+
+	interCert, interKey, interDER := createSignedTestCert(t, &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: "Host Test Intermediate CA"},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		SubjectKeyId:          []byte{4, 5, 6},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}, rootCert, rootKey)
+
+	ocspServer := httptest.NewServer(newTestOCSPHandler(t, interCert, interKey, ocsp.Good))
+	defer ocspServer.Close()
+
+	client, publicURLs := newMappedTestClient(map[string]*httptest.Server{
+		ocspCommonName: ocspServer,
+	})
+
+	_, leafKey, leafDER := createSignedTestCert(t, &x509.Certificate{
+		SerialNumber: big.NewInt(3),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		DNSNames:     []string{"localhost"},
+		NotBefore:    time.Now().Add(-24 * time.Hour),
+		NotAfter:     time.Now().Add(48 * time.Hour),
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		OCSPServer:   []string{publicURLs[ocspCommonName]},
+	}, interCert, interKey)
+
+	tlsCert := tls.Certificate{
+		Certificate: [][]byte{leafDER, interDER},
+		PrivateKey:  leafKey,
+	}
+
+	lc := net.ListenConfig{}
+
+	listener, err := lc.Listen(context.Background(), "tcp", "localhost:0")
+	if err != nil {
+		t.Fatalf("Failed to start TLS listener: %v", err)
+	}
+	defer listener.Close()
+
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatalf("Failed to get server port: %v", err)
+	}
+
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+
+		tlsConn := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{tlsCert}})
+		_ = tlsConn.HandshakeContext(context.Background())
+
+		time.Sleep(50 * time.Millisecond)
+		tlsConn.Close()
+	}()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(rootCert)
+
+	s := NewTestScanner("localhost", port)
+	s.HTTPClient = client
+	s.RootCAs = roots
+
+	err = s.CheckHost(context.Background())
+	if err != nil {
+		t.Fatalf("CheckHost failed: %v", err)
+	}
+
+	if s.EntityCertificate.Status == nil {
+		t.Fatal("Expected EntityCertificate.Status to be set")
+	}
+
+	if s.EntityCertificate.Status.OCSPStatus != ocspStatusGood {
+		t.Errorf("OCSPStatus = %q, want %q", s.EntityCertificate.Status.OCSPStatus, ocspStatusGood)
+	}
+
+	if s.EntityCertificate.Status.CRLStatus != certNoCRL {
+		t.Errorf("CRLStatus = %q, want %q", s.EntityCertificate.Status.CRLStatus, certNoCRL)
 	}
 }

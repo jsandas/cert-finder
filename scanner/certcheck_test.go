@@ -19,6 +19,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -232,7 +233,7 @@ func TestCheckCertStatus(t *testing.T) {
 			},
 			wantValid:      true,
 			wantOCSPStatus: certNoAIA,
-			wantCRLStatus:  certNoAIA,
+			wantCRLStatus:  certNoCRL,
 		},
 		{
 			name: certUnreachable,
@@ -243,7 +244,7 @@ func TestCheckCertStatus(t *testing.T) {
 			},
 			wantValid:     false,
 			wantErrors:    []string{certUnreachable},
-			wantCRLStatus: certNoAIA,
+			wantCRLStatus: certNoCRL,
 		},
 		{
 			name: certValidNoOCSP,
@@ -255,7 +256,7 @@ func TestCheckCertStatus(t *testing.T) {
 			},
 			wantValid:      true,
 			wantOCSPStatus: certValidNoOCSP,
-			wantCRLStatus:  certNoAIA,
+			wantCRLStatus:  certNoCRL,
 		},
 		{
 			name: certValidWithOCSP,
@@ -270,7 +271,7 @@ func TestCheckCertStatus(t *testing.T) {
 			},
 			wantValid:      true,
 			wantOCSPStatus: "Good",
-			wantCRLStatus:  certNoAIA,
+			wantCRLStatus:  certNoCRL,
 		},
 		{
 			name: certValidWithCRL,
@@ -312,7 +313,7 @@ func TestCheckCertStatus(t *testing.T) {
 				"Unable to check OCSP status : failed to create OCSP request: asn1: structure error: empty integer",
 			},
 			wantOCSPStatus: "",
-			wantCRLStatus:  certNoAIA,
+			wantCRLStatus:  certNoCRL,
 		},
 		{
 			name: certUnreachableCRL,
@@ -337,7 +338,7 @@ func TestCheckCertStatus(t *testing.T) {
 			},
 			wantValid:      true,
 			wantOCSPStatus: certValidNoOCSP,
-			wantCRLStatus:  certNoAIA,
+			wantCRLStatus:  certNoCRL,
 		},
 		{
 			name: "Issuer certificate in PKCS7 format",
@@ -349,7 +350,7 @@ func TestCheckCertStatus(t *testing.T) {
 			},
 			wantValid:      true,
 			wantOCSPStatus: certValidNoOCSP,
-			wantCRLStatus:  certNoAIA,
+			wantCRLStatus:  certNoCRL,
 		},
 		{
 			name: "Retrieved certificate is not the issuer",
@@ -362,7 +363,7 @@ func TestCheckCertStatus(t *testing.T) {
 			wantValid:      false,
 			wantErrors:     []string{fmt.Sprintf("%s: retrieved certificate is not the issuer", certUnreachable)},
 			wantOCSPStatus: "",
-			wantCRLStatus:  certNoAIA,
+			wantCRLStatus:  certNoCRL,
 		},
 	}
 
@@ -1928,12 +1929,16 @@ func TestCheckCertStatus_SelfSignedRootNoAIA(t *testing.T) {
 	rootCert, _ := createTestCA(t, "Test Root CA", []byte{9, 9, 9})
 
 	tests := []struct {
-		name string
-		cert *x509.Certificate
+		name           string
+		cert           *x509.Certificate
+		wantOCSPStatus string
+		wantCRLStatus  string
 	}{
 		{
-			name: "self-signed root without AIA",
-			cert: rootCert,
+			name:           "self-signed root without AIA",
+			cert:           rootCert,
+			wantOCSPStatus: certNoAIA,
+			wantCRLStatus:  certNoCRL,
 		},
 		{
 			name: "no AIA even with OCSPServer set",
@@ -1942,6 +1947,8 @@ func TestCheckCertStatus_SelfSignedRootNoAIA(t *testing.T) {
 				NotAfter:   time.Now().Add(24 * time.Hour),
 				OCSPServer: []string{"http://ocsp.example.test"},
 			},
+			wantOCSPStatus: certNoIssuer,
+			wantCRLStatus:  certNoCRL,
 		},
 	}
 
@@ -1956,12 +1963,12 @@ func TestCheckCertStatus_SelfSignedRootNoAIA(t *testing.T) {
 				t.Errorf("Expected no errors, got %v", status.Errors)
 			}
 
-			if status.OCSPStatus != certNoAIA {
-				t.Errorf("OCSPStatus = %q, want %q", status.OCSPStatus, certNoAIA)
+			if status.OCSPStatus != tt.wantOCSPStatus {
+				t.Errorf("OCSPStatus = %q, want %q", status.OCSPStatus, tt.wantOCSPStatus)
 			}
 
-			if status.CRLStatus != certNoAIA {
-				t.Errorf("CRLStatus = %q, want %q", status.CRLStatus, certNoAIA)
+			if status.CRLStatus != tt.wantCRLStatus {
+				t.Errorf("CRLStatus = %q, want %q", status.CRLStatus, tt.wantCRLStatus)
 			}
 		})
 	}
@@ -2922,4 +2929,589 @@ func TestFetchCRL_HTTPErrorAndInvalidPEM(t *testing.T) {
 			t.Fatal("Expected error for invalid PEM CRL, got nil")
 		}
 	})
+}
+
+func createSignedTestCert(
+	t *testing.T,
+	template, parent *x509.Certificate,
+	parentKey *ecdsa.PrivateKey,
+) (*x509.Certificate, *ecdsa.PrivateKey, []byte) {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("Failed to generate key: %v", err)
+	}
+
+	if parent == nil {
+		parent = template
+		parentKey = key
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, template, parent, &key.PublicKey, parentKey)
+	if err != nil {
+		t.Fatalf("Failed to create certificate: %v", err)
+	}
+
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("Failed to parse certificate: %v", err)
+	}
+
+	return cert, key, der
+}
+
+func newTestOCSPHandler(
+	t *testing.T,
+	issuerCert *x509.Certificate,
+	issuerKey *ecdsa.PrivateKey,
+	ocspStatus int,
+) http.HandlerFunc {
+	t.Helper()
+
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read error", http.StatusBadRequest)
+			return
+		}
+
+		req, err := ocsp.ParseRequest(body)
+		if err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+
+		template := ocsp.Response{
+			Status:       ocspStatus,
+			SerialNumber: req.SerialNumber,
+			ThisUpdate:   time.Now(),
+			NextUpdate:   time.Now().Add(24 * time.Hour),
+		}
+		if ocspStatus == ocsp.Revoked {
+			template.RevokedAt = time.Now().Add(-1 * time.Hour)
+		}
+
+		respBytes, err := ocsp.CreateResponse(issuerCert, issuerCert, template, issuerKey)
+		if err != nil {
+			http.Error(w, "create error", http.StatusInternalServerError)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/ocsp-response")
+		w.Write(respBytes)
+	}
+}
+
+// TestCheckCertStatus_NoCRL_ReportsNoCRLDistributionPoints verifies that a certificate with AIA
+// (CA Issuers + OCSP) and no CRL Distribution Points reports certNoCRL rather than certNoAIA.
+func TestCheckCertStatus_NoCRL_ReportsNoCRLDistributionPoints(t *testing.T) {
+	issuerCert, issuerKey, issuerBytes := createTestIssuerAndLeaf(t, []byte{1, 2, 3})
+
+	issuerServer := httptest.NewServer(newSlowOrFastHandler(0, "application/x-x509-ca-cert", issuerBytes))
+	defer issuerServer.Close()
+
+	ocspServer := httptest.NewServer(newTestOCSPHandler(t, issuerCert, issuerKey, ocsp.Good))
+	defer ocspServer.Close()
+
+	client, publicURLs := newMappedTestClient(map[string]*httptest.Server{
+		issuerCommonName: issuerServer,
+		ocspCommonName:   ocspServer,
+	})
+
+	cert := &x509.Certificate{
+		SerialNumber:          big.NewInt(100),
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IssuingCertificateURL: []string{publicURLs[issuerCommonName]},
+		AuthorityKeyId:        []byte{1, 2, 3},
+		OCSPServer:            []string{publicURLs[ocspCommonName]},
+	}
+
+	status := CheckCertStatus(context.Background(), cert, CheckOptions{HTTPClient: client})
+	if !status.IsValid {
+		t.Fatalf("Expected IsValid=true, got false (errors: %v)", status.Errors)
+	}
+
+	if status.OCSPStatus != ocspStatusGood {
+		t.Errorf("OCSPStatus = %q, want %q", status.OCSPStatus, ocspStatusGood)
+	}
+
+	if status.CRLStatus != certNoCRL {
+		t.Errorf("CRLStatus = %q, want %q", status.CRLStatus, certNoCRL)
+	}
+}
+
+// TestCheckCertStatus_AIAFetchFails_StillChecksCRL verifies that CRL checking proceeds
+// even when fetching the AIA CA Issuers URL fails.
+func TestCheckCertStatus_AIAFetchFails_StillChecksCRL(t *testing.T) {
+	issuerCert, issuerKey, _ := createTestIssuerAndLeaf(t, []byte{1, 2, 3})
+
+	failingIssuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unavailable", http.StatusInternalServerError)
+	}))
+	defer failingIssuer.Close()
+
+	goodCRLBytes, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+		Number:     big.NewInt(1),
+		ThisUpdate: time.Now(),
+		NextUpdate: time.Now().Add(24 * time.Hour),
+	}, issuerCert, issuerKey)
+	if err != nil {
+		t.Fatalf("Failed to create good CRL: %v", err)
+	}
+
+	revokedSerial := big.NewInt(88)
+
+	revokedCRLBytes, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+		Number:     big.NewInt(2),
+		ThisUpdate: time.Now(),
+		NextUpdate: time.Now().Add(24 * time.Hour),
+		RevokedCertificateEntries: []x509.RevocationListEntry{
+			{SerialNumber: revokedSerial, RevocationTime: time.Now()},
+		},
+	}, issuerCert, issuerKey)
+	if err != nil {
+		t.Fatalf("Failed to create revoked CRL: %v", err)
+	}
+
+	goodCRLServer := httptest.NewServer(newSlowOrFastHandler(0, "application/pkix-crl", goodCRLBytes))
+	defer goodCRLServer.Close()
+
+	revokedCRLServer := httptest.NewServer(newSlowOrFastHandler(0, "application/pkix-crl", revokedCRLBytes))
+	defer revokedCRLServer.Close()
+
+	client, publicURLs := newMappedTestClient(map[string]*httptest.Server{
+		"fail-issuer.example.test": failingIssuer,
+		"good-crl.example.test":    goodCRLServer,
+		"revoked-crl.example.test": revokedCRLServer,
+	})
+
+	t.Run("good CRL checked despite AIA error", func(t *testing.T) {
+		cert := &x509.Certificate{
+			SerialNumber:          revokedSerial,
+			NotBefore:             time.Now().Add(-24 * time.Hour),
+			NotAfter:              time.Now().Add(24 * time.Hour),
+			IssuingCertificateURL: []string{publicURLs["fail-issuer.example.test"]},
+			CRLDistributionPoints: []string{publicURLs["good-crl.example.test"]},
+		}
+
+		status := CheckCertStatus(context.Background(), cert, CheckOptions{HTTPClient: client})
+		if status.IsValid {
+			t.Fatal("Expected IsValid=false due to AIA failure, got true")
+		}
+
+		if status.CRLStatus != crlStatusGood {
+			t.Errorf("CRLStatus = %q, want %q", status.CRLStatus, crlStatusGood)
+		}
+	})
+
+	t.Run("revoked CRL checked despite AIA error", func(t *testing.T) {
+		cert := &x509.Certificate{
+			SerialNumber:          revokedSerial,
+			NotBefore:             time.Now().Add(-24 * time.Hour),
+			NotAfter:              time.Now().Add(24 * time.Hour),
+			IssuingCertificateURL: []string{publicURLs["fail-issuer.example.test"]},
+			CRLDistributionPoints: []string{publicURLs["revoked-crl.example.test"]},
+		}
+
+		status := CheckCertStatus(context.Background(), cert, CheckOptions{HTTPClient: client})
+		if status.IsValid {
+			t.Fatal("Expected IsValid=false, got true")
+		}
+
+		if !strings.Contains(status.CRLStatus, "Revoked") {
+			t.Errorf("CRLStatus = %q, want substring %q", status.CRLStatus, "Revoked")
+		}
+	})
+}
+
+// TestCheckCertStatus_OCSPWithoutCAIssuers_TrustStore verifies that when AIA contains an OCSP
+// URI without CA Issuers, the issuer certificate is resolved from RootCAs/Intermediates.
+func TestCheckCertStatus_OCSPWithoutCAIssuers_TrustStore(t *testing.T) {
+	rootTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "TrustStore Root CA"},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		SubjectKeyId:          []byte{10, 20, 30},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+	rootCert, rootKey, _ := createSignedTestCert(t, rootTemplate, nil, nil)
+
+	roots := x509.NewCertPool()
+	roots.AddCert(rootCert)
+
+	goodOCSP := httptest.NewServer(newTestOCSPHandler(t, rootCert, rootKey, ocsp.Good))
+	defer goodOCSP.Close()
+
+	revokedOCSP := httptest.NewServer(newTestOCSPHandler(t, rootCert, rootKey, ocsp.Revoked))
+	defer revokedOCSP.Close()
+
+	crlBytes, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+		Number:     big.NewInt(1),
+		ThisUpdate: time.Now(),
+		NextUpdate: time.Now().Add(24 * time.Hour),
+	}, rootCert, rootKey)
+	if err != nil {
+		t.Fatalf("Failed to create CRL: %v", err)
+	}
+
+	crlServer := httptest.NewServer(newSlowOrFastHandler(0, "application/pkix-crl", crlBytes))
+	defer crlServer.Close()
+
+	client, publicURLs := newMappedTestClient(map[string]*httptest.Server{
+		"good-ocsp.example.test":    goodOCSP,
+		"revoked-ocsp.example.test": revokedOCSP,
+		crlCommonName:               crlServer,
+	})
+
+	crossTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: "Cross-Signed Root CA"},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		OCSPServer:            []string{publicURLs["good-ocsp.example.test"]},
+		CRLDistributionPoints: []string{publicURLs[crlCommonName]},
+	}
+	crossCert, _, _ := createSignedTestCert(t, crossTemplate, rootCert, rootKey)
+
+	t.Run("cross-signed CA OCSP Good and CRL Good", func(t *testing.T) {
+		status := CheckCertStatus(context.Background(), crossCert, CheckOptions{
+			HTTPClient: client,
+			RootCAs:    roots,
+		})
+		if !status.IsValid {
+			t.Fatalf("Expected IsValid=true, got false (errors: %v)", status.Errors)
+		}
+
+		if status.Errors != nil {
+			t.Fatalf("Expected nil errors, got %v", status.Errors)
+		}
+
+		if status.OCSPStatus != ocspStatusGood {
+			t.Errorf("OCSPStatus = %q, want %q", status.OCSPStatus, ocspStatusGood)
+		}
+
+		if status.CRLStatus != crlStatusGood {
+			t.Errorf("CRLStatus = %q, want %q", status.CRLStatus, crlStatusGood)
+		}
+	})
+
+	t.Run("cross-signed CA OCSP Revoked", func(t *testing.T) {
+		revokedTemplate := *crossTemplate
+		revokedTemplate.SerialNumber = big.NewInt(3)
+		revokedTemplate.OCSPServer = []string{publicURLs["revoked-ocsp.example.test"]}
+		revokedCert, _, _ := createSignedTestCert(t, &revokedTemplate, rootCert, rootKey)
+
+		status := CheckCertStatus(context.Background(), revokedCert, CheckOptions{
+			HTTPClient: client,
+			RootCAs:    roots,
+		})
+		if status.IsValid {
+			t.Fatal("Expected IsValid=false for revoked cert, got true")
+		}
+
+		if !strings.Contains(status.OCSPStatus, "Revoked") {
+			t.Errorf("OCSPStatus = %q, want substring %q", status.OCSPStatus, "Revoked")
+		}
+	})
+
+	t.Run("issuer not in truststore reports certNoIssuer and checks CRL", func(t *testing.T) {
+		emptyRoots := x509.NewCertPool()
+
+		status := CheckCertStatus(context.Background(), crossCert, CheckOptions{
+			HTTPClient: client,
+			RootCAs:    emptyRoots,
+		})
+		if !status.IsValid {
+			t.Fatalf("Expected IsValid=true, got false (errors: %v)", status.Errors)
+		}
+
+		if status.Errors != nil {
+			t.Fatalf("Expected nil errors, got %v", status.Errors)
+		}
+
+		if status.OCSPStatus != certNoIssuer {
+			t.Errorf("OCSPStatus = %q, want %q", status.OCSPStatus, certNoIssuer)
+		}
+
+		if status.CRLStatus != crlStatusGood {
+			t.Errorf("CRLStatus = %q, want %q", status.CRLStatus, crlStatusGood)
+		}
+	})
+
+	t.Run("leaf resolves intermediate issuer from Intermediates pool", func(t *testing.T) {
+		interTemplate := &x509.Certificate{
+			SerialNumber:          big.NewInt(4),
+			Subject:               pkix.Name{CommonName: "Intermediate CA"},
+			NotBefore:             time.Now().Add(-24 * time.Hour),
+			NotAfter:              time.Now().Add(48 * time.Hour),
+			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+			SubjectKeyId:          []byte{11, 22, 33},
+			IsCA:                  true,
+			BasicConstraintsValid: true,
+		}
+		interCert, interKey, _ := createSignedTestCert(t, interTemplate, rootCert, rootKey)
+
+		interOCSP := httptest.NewServer(newTestOCSPHandler(t, interCert, interKey, ocsp.Good))
+		defer interOCSP.Close()
+
+		interClient, interURLs := newMappedTestClient(map[string]*httptest.Server{
+			"inter-ocsp.example.test": interOCSP,
+		})
+
+		leafTemplate := &x509.Certificate{
+			SerialNumber: big.NewInt(5),
+			Subject:      pkix.Name{CommonName: "Leaf Without CA Issuers"},
+			NotBefore:    time.Now().Add(-24 * time.Hour),
+			NotAfter:     time.Now().Add(48 * time.Hour),
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			OCSPServer:   []string{interURLs["inter-ocsp.example.test"]},
+		}
+		leafCert, _, _ := createSignedTestCert(t, leafTemplate, interCert, interKey)
+
+		intermediates := x509.NewCertPool()
+		intermediates.AddCert(interCert)
+
+		status := CheckCertStatus(context.Background(), leafCert, CheckOptions{
+			HTTPClient:    interClient,
+			RootCAs:       roots,
+			Intermediates: intermediates,
+		})
+		if !status.IsValid {
+			t.Fatalf("Expected IsValid=true, got false (errors: %v)", status.Errors)
+		}
+
+		if status.OCSPStatus != ocspStatusGood {
+			t.Errorf("OCSPStatus = %q, want %q", status.OCSPStatus, ocspStatusGood)
+		}
+
+		if status.CRLStatus != certNoCRL {
+			t.Errorf("CRLStatus = %q, want %q", status.CRLStatus, certNoCRL)
+		}
+	})
+
+	t.Run("self-signed cert with OCSPServer does not query itself", func(t *testing.T) {
+		selfTemplate := &x509.Certificate{
+			SerialNumber:          big.NewInt(6),
+			Subject:               pkix.Name{CommonName: "Self-Signed With OCSP"},
+			NotBefore:             time.Now().Add(-24 * time.Hour),
+			NotAfter:              time.Now().Add(48 * time.Hour),
+			KeyUsage:              x509.KeyUsageCertSign,
+			IsCA:                  true,
+			BasicConstraintsValid: true,
+			OCSPServer:            []string{publicURLs["good-ocsp.example.test"]},
+		}
+		selfCert, _, _ := createSignedTestCert(t, selfTemplate, nil, nil)
+
+		selfRoots := x509.NewCertPool()
+		selfRoots.AddCert(selfCert)
+
+		status := CheckCertStatus(context.Background(), selfCert, CheckOptions{
+			HTTPClient: client,
+			RootCAs:    selfRoots,
+		})
+		if !status.IsValid {
+			t.Fatalf("Expected IsValid=true, got false (errors: %v)", status.Errors)
+		}
+
+		if status.OCSPStatus != certNoIssuer {
+			t.Errorf("OCSPStatus = %q, want %q", status.OCSPStatus, certNoIssuer)
+		}
+	})
+}
+
+// TestTrustStoreHelpers directly covers edge cases in isSelfSigned, findIssuerFromTrustStore,
+// and selectIssuerFromChains.
+func TestTrustStoreHelpers(t *testing.T) {
+	caNoSKI, caNoSKIKey, _ := createSignedTestCert(t, &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "No SKI CA"},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}, nil, nil)
+
+	caWithSKI, _, _ := createSignedTestCert(t, &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: "With SKI CA"},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		SubjectKeyId:          []byte{1, 2, 3},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}, nil, nil)
+
+	leaf, _, _ := createSignedTestCert(t, &x509.Certificate{
+		SerialNumber:   big.NewInt(3),
+		Subject:        pkix.Name{CommonName: "Helper Leaf"},
+		NotBefore:      time.Now().Add(-24 * time.Hour),
+		NotAfter:       time.Now().Add(48 * time.Hour),
+		AuthorityKeyId: []byte{1, 2, 3},
+	}, caNoSKI, caNoSKIKey)
+
+	// Clear auto-generated SKI on caNoSKI and force leaf AKI to match caWithSKI.
+	caNoSKI.SubjectKeyId = nil
+	leaf.AuthorityKeyId = []byte{1, 2, 3}
+
+	if !isSelfSigned(caNoSKI) {
+		t.Error("Expected self-signed CA to return true")
+	}
+
+	if isSelfSigned(leaf) {
+		t.Error("Expected leaf certificate to return false")
+	}
+
+	if isSelfSigned(&x509.Certificate{}) {
+		t.Error("Expected empty certificate to return false")
+	}
+
+	if got := findIssuerFromTrustStore(nil, CheckOptions{}); got != nil {
+		t.Errorf("Expected nil for nil cert, got %v", got)
+	}
+
+	if got := findIssuerFromTrustStore(&x509.Certificate{}, CheckOptions{}); got != nil {
+		t.Errorf("Expected nil for empty Raw cert, got %v", got)
+	}
+
+	if got := findIssuerFromTrustStore(caNoSKI, CheckOptions{}); got != nil {
+		t.Errorf("Expected nil for self-signed cert, got %v", got)
+	}
+
+	if got := findIssuerFromTrustStore(leaf, CheckOptions{RootCAs: x509.NewCertPool()}); got != nil {
+		t.Errorf("Expected nil on Verify failure, got %v", got)
+	}
+
+	if got := selectIssuerFromChains(leaf, [][]*x509.Certificate{{leaf}, {leaf, leaf}}); got != nil {
+		t.Errorf("Expected nil for short/self chains, got %v", got)
+	}
+
+	// Multiple chains: AKI/SKI match selects caWithSKI.
+	chains := [][]*x509.Certificate{{leaf, caNoSKI}, {leaf, caWithSKI}}
+	if got := selectIssuerFromChains(leaf, chains); got == nil || !bytes.Equal(got.Raw, caWithSKI.Raw) {
+		t.Errorf("Expected AKI/SKI match %q, got %v", caWithSKI.Subject.CommonName, got)
+	}
+
+	// Fallback to candidates[0] when findIssuerCert returns nil.
+	fallbackChains := [][]*x509.Certificate{{leaf, caNoSKI}}
+	if got := selectIssuerFromChains(leaf, fallbackChains); got == nil || !bytes.Equal(got.Raw, caNoSKI.Raw) {
+		t.Errorf("Expected fallback %q, got %v", caNoSKI.Subject.CommonName, got)
+	}
+}
+
+// TestLoadRootPEMPool verifies PEM bundle loading and error handling.
+func TestLoadRootPEMPool(t *testing.T) {
+	dir := t.TempDir()
+
+	if pool := loadRootPEMPool(nil); pool != nil {
+		t.Error("Expected nil pool for empty file list")
+	}
+
+	if pool := loadRootPEMPool([]string{filepath.Join(dir, "missing.pem")}); pool != nil {
+		t.Error("Expected nil pool for missing file")
+	}
+
+	invalidPath := filepath.Join(dir, "invalid.pem")
+
+	err := os.WriteFile(invalidPath, []byte("not a pem"), 0600)
+	if err != nil {
+		t.Fatalf("Failed to write invalid PEM file: %v", err)
+	}
+
+	if pool := loadRootPEMPool([]string{invalidPath}); pool != nil {
+		t.Error("Expected nil pool for invalid PEM file")
+	}
+
+	caCert, caKey, caDER := createSignedTestCert(t, &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "PEM Bundle Root CA"},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}, nil, nil)
+
+	validPath := filepath.Join(dir, "valid.pem")
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+
+	err = os.WriteFile(validPath, pemBytes, 0600)
+	if err != nil {
+		t.Fatalf("Failed to write valid PEM file: %v", err)
+	}
+
+	pool := loadRootPEMPool([]string{invalidPath, validPath})
+	if pool == nil {
+		t.Fatal("Expected non-nil pool when a valid PEM file is present")
+	}
+
+	leaf, _, _ := createSignedTestCert(t, &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "PEM Bundle Leaf"},
+		NotBefore:    time.Now().Add(-24 * time.Hour),
+		NotAfter:     time.Now().Add(48 * time.Hour),
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}, caCert, caKey)
+
+	got := findIssuerFromTrustStore(leaf, CheckOptions{RootCAs: pool})
+	if got == nil || !bytes.Equal(got.Raw, caCert.Raw) {
+		t.Fatalf("Expected loaded pool to verify issuer %q, got %v", caCert.Subject.CommonName, got)
+	}
+}
+
+// TestFindIssuerFromTrustStore_FallbackRoots verifies that when opts.RootCAs is nil and platform
+// verification fails, findIssuerFromTrustStore retries with fallbackSystemRoots.
+func TestFindIssuerFromTrustStore_FallbackRoots(t *testing.T) {
+	caCert, caKey, _ := createSignedTestCert(t, &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Fallback Root CA"},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}, nil, nil)
+
+	leaf, _, _ := createSignedTestCert(t, &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "Fallback Leaf"},
+		NotBefore:    time.Now().Add(-24 * time.Hour),
+		NotAfter:     time.Now().Add(48 * time.Hour),
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}, caCert, caKey)
+
+	origFallback := fallbackSystemRoots
+	defer func() {
+		fallbackSystemRoots = origFallback
+	}()
+
+	fallbackSystemRoots = func() *x509.CertPool {
+		return nil
+	}
+
+	if got := findIssuerFromTrustStore(leaf, CheckOptions{}); got != nil {
+		t.Fatalf("Expected nil when fallback returns nil, got %v", got)
+	}
+
+	fallbackPool := x509.NewCertPool()
+	fallbackPool.AddCert(caCert)
+
+	fallbackSystemRoots = func() *x509.CertPool {
+		return fallbackPool
+	}
+
+	got := findIssuerFromTrustStore(leaf, CheckOptions{})
+	if got == nil || !bytes.Equal(got.Raw, caCert.Raw) {
+		t.Fatalf("Expected fallback issuer %q, got %v", caCert.Subject.CommonName, got)
+	}
 }
