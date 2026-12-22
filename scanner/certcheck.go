@@ -579,14 +579,6 @@ func CheckCertStatus(ctx context.Context, cert *x509.Certificate, opts CheckOpti
 		LastChecked: time.Now(),
 	}
 
-	// If a per-check timeout is provided in options, derive a child context
-	if opts.Timeout > 0 {
-		var cancel context.CancelFunc
-
-		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
-		defer cancel()
-	}
-
 	// Check basic validity period
 	now := time.Now()
 	if now.Before(cert.NotBefore) {
@@ -604,7 +596,13 @@ func CheckCertStatus(ctx context.Context, cert *x509.Certificate, opts CheckOpti
 	}
 
 	// Get issuer certificate
-	issuerCert, err := getIssuerCert(ctx, opts.HTTPClient, cert)
+	ctx1 := ctx
+	if opts.Timeout > 0 {
+		var cancel1 context.CancelFunc
+		ctx1, cancel1 = context.WithTimeout(ctx, opts.Timeout)
+		defer cancel1()
+	}
+	issuerCert, err := getIssuerCert(ctx1, opts.HTTPClient, cert)
 	if err != nil {
 		status.IsValid = false
 		status.Errors = append(status.Errors, fmt.Sprintf("%s: %v", certUnreachable, err))
@@ -622,13 +620,25 @@ func CheckCertStatus(ctx context.Context, cert *x509.Certificate, opts CheckOpti
 	}
 
 	// Check OCSP status
-	err = checkOCSP(ctx, cert, issuerCert, status, opts)
+	ctx2 := ctx
+	if opts.Timeout > 0 {
+		var cancel2 context.CancelFunc
+		ctx2, cancel2 = context.WithTimeout(ctx, opts.Timeout)
+		defer cancel2()
+	}
+	err = checkOCSP(ctx2, cert, issuerCert, status, opts)
 	if err != nil {
 		status.Errors = append(status.Errors, fmt.Sprintf("%s : %v", certUnreachableOCSP, err))
 	}
 
 	// Check CRL status
-	err = checkCRL(ctx, cert, status, opts)
+	ctx3 := ctx
+	if opts.Timeout > 0 {
+		var cancel3 context.CancelFunc
+		ctx3, cancel3 = context.WithTimeout(ctx, opts.Timeout)
+		defer cancel3()
+	}
+	err = checkCRL(ctx3, cert, status, opts)
 	if err != nil {
 		status.Errors = append(status.Errors, fmt.Sprintf("%s : %v", certUnreachableCRL, err))
 	}
