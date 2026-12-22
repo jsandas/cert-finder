@@ -1,12 +1,14 @@
 package scanner
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -134,6 +136,14 @@ func TestCheckCertStatus(t *testing.T) {
 	}))
 	defer issuerServer.Close()
 
+	// Setup mock PKCS#7 (.p7c) issuer server
+	p7cBytes := buildTestPKCS7DER(t, issuerBytes)
+	p7cIssuerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/pkcs7-mime")
+		w.Write(p7cBytes)
+	}))
+	defer p7cIssuerServer.Close()
+
 	// Create and setup OCSP server
 	ocspServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Create a proper OCSP response with full certificate details
@@ -176,6 +186,7 @@ func TestCheckCertStatus(t *testing.T) {
 		crlCommonName:               crlServer,
 		issuerCommonName:            issuerServer,
 		ocspCommonName:              ocspServer,
+		"p7c-issuer.example.test":   p7cIssuerServer,
 		"pem-issuer.example.test":   pemIssuerServer,
 		"wrong-issuer.example.test": wrongIssuerServer,
 	})
@@ -218,9 +229,9 @@ func TestCheckCertStatus(t *testing.T) {
 				NotBefore: time.Now().Add(-24 * time.Hour),
 				NotAfter:  time.Now().Add(24 * time.Hour),
 			},
-			wantValid:     false,
-			wantErrors:    []string{fmt.Sprintf("%s: no CA issuers found in AIA extension", certUnreachable)},
-			wantCRLStatus: certNoAIA,
+			wantValid:      true,
+			wantOCSPStatus: certNoAIA,
+			wantCRLStatus:  certNoAIA,
 		},
 		{
 			name: certUnreachable,
@@ -321,6 +332,18 @@ func TestCheckCertStatus(t *testing.T) {
 				NotBefore:             time.Now().Add(-24 * time.Hour),
 				NotAfter:              time.Now().Add(24 * time.Hour),
 				IssuingCertificateURL: []string{publicURLs["pem-issuer.example.test"]},
+				AuthorityKeyId:        []byte{1, 2, 3},
+			},
+			wantValid:      true,
+			wantOCSPStatus: certValidNoOCSP,
+			wantCRLStatus:  certNoAIA,
+		},
+		{
+			name: "Issuer certificate in PKCS7 format",
+			cert: &x509.Certificate{
+				NotBefore:             time.Now().Add(-24 * time.Hour),
+				NotAfter:              time.Now().Add(24 * time.Hour),
+				IssuingCertificateURL: []string{publicURLs["p7c-issuer.example.test"]},
 				AuthorityKeyId:        []byte{1, 2, 3},
 			},
 			wantValid:      true,
@@ -457,6 +480,14 @@ func TestCheckCertStatus_CustomHTTPClient(t *testing.T) {
 		w.Write(issuerBytes)
 	}))
 	defer issuerServer.Close()
+
+	// Setup mock PKCS#7 (.p7c) issuer server
+	p7cBytes := buildTestPKCS7DER(t, issuerBytes)
+	p7cIssuerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/pkcs7-mime")
+		w.Write(p7cBytes)
+	}))
+	defer p7cIssuerServer.Close()
 
 	routedClient, publicURLs := newMappedTestClient(map[string]*httptest.Server{
 		issuerCommonName: issuerServer,
@@ -924,11 +955,6 @@ func TestGetIssuerCert_ErrorCases(t *testing.T) {
 		cert    *x509.Certificate
 		wantErr string
 	}{
-		{
-			name:    "no AIA extension",
-			cert:    &x509.Certificate{},
-			wantErr: "no CA issuers found in AIA extension",
-		},
 		{
 			name: "unreachable issuer",
 			cert: &x509.Certificate{
@@ -1756,4 +1782,309 @@ func newMappedTestClient(servers map[string]*httptest.Server) (*http.Client, map
 	}
 
 	return &http.Client{Transport: transport}, publicURLs
+}
+
+func createTestCA(t *testing.T, commonName string, ski []byte) (*x509.Certificate, []byte) {
+	t.Helper()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("Failed to generate CA key: %v", err)
+	}
+
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: commonName},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		SubjectKeyId:          ski,
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("Failed to create CA certificate: %v", err)
+	}
+
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("Failed to parse CA certificate: %v", err)
+	}
+
+	return cert, der
+}
+
+func buildTestPKCS7DER(t *testing.T, certsDER ...[]byte) []byte {
+	t.Helper()
+
+	var concatCerts []byte
+	for _, c := range certsDER {
+		concatCerts = append(concatCerts, c...)
+	}
+
+	oidData := asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 1}
+	contentInfoBytes, err := asn1.Marshal(struct {
+		ContentType asn1.ObjectIdentifier
+	}{ContentType: oidData})
+	if err != nil {
+		t.Fatalf("Failed to marshal inner ContentInfo: %v", err)
+	}
+
+	signedData := struct {
+		Version          int
+		DigestAlgorithms asn1.RawValue
+		ContentInfo      asn1.RawValue
+		Certificates     asn1.RawValue `asn1:"optional,tag:0"`
+	}{
+		Version:          1,
+		DigestAlgorithms: asn1.RawValue{FullBytes: []byte{0x31, 0x00}},
+		ContentInfo:      asn1.RawValue{FullBytes: contentInfoBytes},
+	}
+
+	if len(concatCerts) > 0 {
+		signedData.Certificates = asn1.RawValue{
+			Class:      asn1.ClassContextSpecific,
+			Tag:        0,
+			IsCompound: true,
+			Bytes:      concatCerts,
+		}
+	}
+
+	signedDataDER, err := asn1.Marshal(signedData)
+	if err != nil {
+		t.Fatalf("Failed to marshal SignedData: %v", err)
+	}
+
+	envelope := struct {
+		ContentType asn1.ObjectIdentifier
+		Content     asn1.RawValue
+	}{
+		ContentType: oidPKCS7SignedData,
+		Content: asn1.RawValue{
+			Class:      asn1.ClassContextSpecific,
+			Tag:        0,
+			IsCompound: true,
+			Bytes:      signedDataDER,
+		},
+	}
+
+	p7DER, err := asn1.Marshal(envelope)
+	if err != nil {
+		t.Fatalf("Failed to marshal PKCS#7 ContentInfo: %v", err)
+	}
+
+	return p7DER
+}
+
+func buildTestPKCS7BERIndefinite(certsDER ...[]byte) []byte {
+	oidSignedDataDER, _ := asn1.Marshal(oidPKCS7SignedData)
+	oidDataDER, _ := asn1.Marshal(asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 1})
+	versionDER, _ := asn1.Marshal(1)
+
+	var certsContent []byte
+	for _, c := range certsDER {
+		certsContent = append(certsContent, c...)
+	}
+
+	var buf bytes.Buffer
+	// ContentInfo SEQUENCE (indefinite)
+	buf.Write([]byte{0x30, 0x80})
+	buf.Write(oidSignedDataDER)
+	// [0] EXPLICIT SignedData (indefinite)
+	buf.Write([]byte{0xa0, 0x80})
+	// SignedData SEQUENCE (indefinite)
+	buf.Write([]byte{0x30, 0x80})
+	buf.Write(versionDER)
+	// DigestAlgorithms SET {}
+	buf.Write([]byte{0x31, 0x00})
+	// ContentInfo SEQUENCE { id-data }
+	buf.Write([]byte{0x30, 0x80})
+	buf.Write(oidDataDER)
+	buf.Write([]byte{0x00, 0x00})
+	// Certificates [0] IMPLICIT (indefinite)
+	buf.Write([]byte{0xa0, 0x80})
+	buf.Write(certsContent)
+	buf.Write([]byte{0x00, 0x00})
+	// SignerInfos SET {}
+	buf.Write([]byte{0x31, 0x00})
+	// Close SignedData, [0], ContentInfo
+	buf.Write([]byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00})
+
+	return buf.Bytes()
+}
+
+// TestGetIssuerCert_NoAIA verifies that getIssuerCert returns (nil, nil) when a certificate
+// has no CA issuer URLs in its AIA extension.
+func TestGetIssuerCert_NoAIA(t *testing.T) {
+	issuer, err := getIssuerCert(context.Background(), http.DefaultClient, &x509.Certificate{})
+	if err != nil {
+		t.Fatalf("Expected nil error for empty AIA URLs, got %v", err)
+	}
+
+	if issuer != nil {
+		t.Fatalf("Expected nil issuer for empty AIA URLs, got %v", issuer)
+	}
+}
+
+// TestCheckCertStatus_SelfSignedRootNoAIA verifies that valid self-signed root CAs without AIA URLs
+// are reported valid with no errors and do not panic even when OCSPServer is populated.
+func TestCheckCertStatus_SelfSignedRootNoAIA(t *testing.T) {
+	rootCert, _ := createTestCA(t, "Test Root CA", []byte{9, 9, 9})
+
+	tests := []struct {
+		name string
+		cert *x509.Certificate
+	}{
+		{
+			name: "self-signed root without AIA",
+			cert: rootCert,
+		},
+		{
+			name: "no AIA even with OCSPServer set",
+			cert: &x509.Certificate{
+				NotBefore:  time.Now().Add(-24 * time.Hour),
+				NotAfter:   time.Now().Add(24 * time.Hour),
+				OCSPServer: []string{"http://ocsp.example.test"},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			status := CheckCertStatus(context.Background(), tt.cert, CheckOptions{})
+			if !status.IsValid {
+				t.Errorf("Expected IsValid=true, got false (errors: %v)", status.Errors)
+			}
+
+			if len(status.Errors) != 0 {
+				t.Errorf("Expected no errors, got %v", status.Errors)
+			}
+
+			if status.OCSPStatus != certNoAIA {
+				t.Errorf("OCSPStatus = %q, want %q", status.OCSPStatus, certNoAIA)
+			}
+
+			if status.CRLStatus != certNoAIA {
+				t.Errorf("CRLStatus = %q, want %q", status.CRLStatus, certNoAIA)
+			}
+		})
+	}
+}
+
+// TestGetIssuerCert_PKCS7 verifies that getIssuerCert extracts matching issuer certificates from
+// single-cert DER, multi-cert DER, PEM-wrapped PKCS7, and BER indefinite-length .p7c envelopes.
+func TestGetIssuerCert_PKCS7(t *testing.T) {
+	_, wrongDER := createTestCA(t, "Wrong CA", []byte{4, 5, 6})
+	issuerCert, issuerDER := createTestCA(t, "Matching Issuer CA", []byte{1, 2, 3})
+
+	singleDER := buildTestPKCS7DER(t, issuerDER)
+	multiDER := buildTestPKCS7DER(t, wrongDER, issuerDER)
+	pemP7 := pem.EncodeToMemory(&pem.Block{Type: "PKCS7", Bytes: multiDER})
+	berIndef := buildTestPKCS7BERIndefinite(wrongDER, issuerDER)
+
+	tests := []struct {
+		name    string
+		payload []byte
+	}{
+		{name: "single-cert DER p7c", payload: singleDER},
+		{name: "multi-cert DER p7c", payload: multiDER},
+		{name: "PEM-wrapped PKCS7", payload: pemP7},
+		{name: "BER indefinite-length p7c", payload: berIndef},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/pkcs7-mime")
+				w.Write(tt.payload)
+			}))
+			defer server.Close()
+
+			client, publicURLs := newMappedTestClient(map[string]*httptest.Server{
+				"p7c.example.test": server,
+			})
+
+			cert := &x509.Certificate{
+				IssuingCertificateURL: []string{publicURLs["p7c.example.test"]},
+				AuthorityKeyId:        []byte{1, 2, 3},
+			}
+
+			got, err := getIssuerCert(context.Background(), client, cert)
+			if err != nil {
+				t.Fatalf("getIssuerCert failed: %v", err)
+			}
+
+			if !bytes.Equal(got.Raw, issuerCert.Raw) {
+				t.Errorf("got issuer %q, want %q", got.Subject.CommonName, issuerCert.Subject.CommonName)
+			}
+		})
+	}
+}
+
+// TestGetIssuerCert_PKCS7_WrongIssuer verifies that a .p7c envelope containing only non-matching
+// certificates fails with "retrieved certificate is not the issuer".
+func TestGetIssuerCert_PKCS7_WrongIssuer(t *testing.T) {
+	_, wrongDER := createTestCA(t, "Wrong CA", []byte{4, 5, 6})
+	p7 := buildTestPKCS7DER(t, wrongDER)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write(p7)
+	}))
+	defer server.Close()
+
+	client, publicURLs := newMappedTestClient(map[string]*httptest.Server{
+		"wrong-p7c.example.test": server,
+	})
+
+	cert := &x509.Certificate{
+		IssuingCertificateURL: []string{publicURLs["wrong-p7c.example.test"]},
+		AuthorityKeyId:        []byte{1, 2, 3},
+	}
+
+	_, err := getIssuerCert(context.Background(), client, cert)
+	if err == nil {
+		t.Fatal("Expected error for wrong issuer in PKCS#7 envelope, got nil")
+	}
+
+	if !strings.Contains(err.Error(), "retrieved certificate is not the issuer") {
+		t.Errorf("Expected wrong issuer error, got %q", err.Error())
+	}
+}
+
+// TestParsePKCS7Certs_ErrorCases verifies that parsePKCS7Certs rejects unsupported content types,
+// SignedData envelopes with no certificates, and malformed or truncated BER/DER input.
+func TestParsePKCS7Certs_ErrorCases(t *testing.T) {
+	wrongOID, err := asn1.Marshal(struct {
+		ContentType asn1.ObjectIdentifier
+	}{
+		ContentType: asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 1},
+	})
+	if err != nil {
+		t.Fatalf("Failed to marshal wrong-OID ContentInfo: %v", err)
+	}
+
+	emptyCerts := buildTestPKCS7DER(t)
+
+	tests := []struct {
+		name string
+		data []byte
+	}{
+		{name: "wrong content type OID", data: wrongOID},
+		{name: "SignedData with no certificates", data: emptyCerts},
+		{name: "empty input", data: []byte{}},
+		{name: "truncated BER", data: []byte{0x30, 0x80, 0x06, 0x02, 0x2a}},
+		{name: "primitive indefinite length", data: []byte{0x04, 0x80, 0x00, 0x00}},
+		{name: "trailing bytes", data: []byte{0x30, 0x00, 0x00}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := parsePKCS7Certs(tt.data)
+			if err == nil {
+				t.Fatalf("Expected error for %s, got nil", tt.name)
+			}
+		})
+	}
 }
