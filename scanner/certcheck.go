@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/asn1"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -37,15 +39,12 @@ const (
 var (
 	lookupIPAddr              = net.DefaultResolver.LookupIPAddr
 	oidPKCS7SignedData        = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 2}
+	isDarwin                  = runtime.GOOS == "darwin"
 	fallbackSystemRootsOnce   sync.Once
 	cachedFallbackSystemRoots *x509.CertPool
 	fallbackSystemRoots       = getFallbackSystemRoots
 	systemRootPEMFiles        = []string{
-		"/etc/ssl/cert.pem",                                 // macOS, Alpine Linux
-		"/etc/ssl/certs/ca-certificates.crt",                // Debian/Ubuntu/Gentoo
-		"/etc/pki/tls/certs/ca-bundle.crt",                  // Amazon Linux, AWS Lambda, Fedora, RHEL
-		"/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // CentOS, RHEL, Amazon Linux 2023
-		"/etc/ssl/ca-bundle.pem",                            // OpenSUSE
+		"/etc/ssl/cert.pem", // macOS system root bundle
 	}
 )
 
@@ -77,7 +76,10 @@ type CertStatus struct {
 // HTTP attempt (including DNS resolution, round-trip, and body read).
 // To bound the overall duration of CheckCertStatus, pass a context with a deadline.
 // When RootCAs is nil, the host or OS system trust store is used if an issuer
-// certificate must be resolved for OCSP without an AIA CA Issuers URL.
+// certificate must be resolved without a usable AIA CA Issuers URL.
+// Intermediates should contain only intermediate or issuer certificates and exclude
+// the target certificate itself so unanchored issuer lookup does not short-circuit
+// to a self-chain.
 type CheckOptions struct {
 	IncludeStatusData bool
 	HTTPClient        *http.Client
@@ -677,32 +679,78 @@ func findIssuerFromTrustStore(cert *x509.Certificate, opts CheckOptions) *x509.C
 		return nil
 	}
 
-	issuer := verifyAndSelectIssuer(cert, opts.RootCAs, opts.Intermediates)
-	if issuer != nil || opts.RootCAs != nil {
+	issuer, verifyErr := verifyAndSelectIssuer(cert, opts.RootCAs, opts.Intermediates)
+	if issuer != nil {
 		return issuer
 	}
 
-	// On macOS, cert.Verify with nil Roots uses SecPolicyCreateSSL, which rejects
-	// some valid CA or long-lived certificates; fall back to on-disk PEM bundles.
-	roots := fallbackSystemRoots()
-	if roots == nil {
-		return nil
+	if opts.Intermediates != nil {
+		issuer, _ = verifyAndSelectIssuer(cert, opts.Intermediates, nil)
+		if issuer != nil {
+			return issuer
+		}
 	}
 
-	return verifyAndSelectIssuer(cert, roots, opts.Intermediates)
+	if shouldUseDarwinPEMFallback(opts.RootCAs, verifyErr) {
+		roots := fallbackSystemRoots()
+		if roots != nil {
+			issuer, _ = verifyAndSelectIssuer(cert, roots, opts.Intermediates)
+			return issuer
+		}
+	}
+
+	return nil
 }
 
-func verifyAndSelectIssuer(cert *x509.Certificate, roots, intermediates *x509.CertPool) *x509.Certificate {
+func isMacOSPolicyRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	var unknownAuthErr x509.UnknownAuthorityError
+
+	var invalidErr x509.CertificateInvalidError
+
+	var hostnameErr x509.HostnameError
+
+	if errors.As(err, &unknownAuthErr) || errors.As(err, &invalidErr) || errors.As(err, &hostnameErr) {
+		return false
+	}
+
+	return strings.Contains(err.Error(), "not standards compliant")
+}
+
+func shouldUseDarwinPEMFallback(roots *x509.CertPool, verifyErr error) bool {
+	if !isDarwin || !isMacOSPolicyRejection(verifyErr) {
+		return false
+	}
+
+	if roots == nil {
+		return true
+	}
+
+	sysPool, err := x509.SystemCertPool()
+	if err != nil {
+		return false
+	}
+
+	return roots.Equal(sysPool)
+}
+
+func verifyAndSelectIssuer(
+	cert *x509.Certificate,
+	roots, intermediates *x509.CertPool,
+) (*x509.Certificate, error) {
 	chains, err := cert.Verify(x509.VerifyOptions{
 		Roots:         roots,
 		Intermediates: intermediates,
 		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
 	})
 	if err != nil {
-		return nil
+		return nil, err
 	}
 
-	return selectIssuerFromChains(cert, chains)
+	return selectIssuerFromChains(cert, chains), nil
 }
 
 func getFallbackSystemRoots() *x509.CertPool {
@@ -791,10 +839,16 @@ func CheckCertStatus(ctx context.Context, cert *x509.Certificate, opts CheckOpti
 func checkOCSPStatus(ctx context.Context, cert *x509.Certificate, status *CertStatus, opts CheckOptions) {
 	issuerCert, err := getIssuerCertWithTimeout(ctx, opts.HTTPClient, cert, opts.Timeout)
 	if err != nil {
-		status.IsValid = false
-		status.Errors = append(status.Errors, fmt.Sprintf("%s: %v", certUnreachable, err))
+		if ctx.Err() == nil {
+			issuerCert = findIssuerFromTrustStore(cert, opts)
+		}
 
-		return
+		if issuerCert == nil {
+			status.IsValid = false
+			status.Errors = append(status.Errors, fmt.Sprintf("%s: %v", certUnreachable, err))
+
+			return
+		}
 	}
 
 	if issuerCert == nil {

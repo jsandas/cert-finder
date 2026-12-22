@@ -34,6 +34,7 @@ const (
 	aiaUrl                 = "http://invalid.example.com"
 	testCaseInvalidDERCert = "invalid-der"
 	invalidURLScheme       = "invalid URL scheme"
+	pemTypeCertificate     = "CERTIFICATE"
 )
 
 var testCertSubject = pkix.Name{
@@ -86,7 +87,7 @@ func TestCheckCertStatus(t *testing.T) {
 	}
 
 	// Create PEM-encoded issuer for testing PEM parsing
-	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issuerBytes})
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: pemTypeCertificate, Bytes: issuerBytes})
 	pemIssuerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/x-x509-ca-cert")
 		w.Write(pemBytes)
@@ -3443,7 +3444,7 @@ func TestLoadRootPEMPool(t *testing.T) {
 	}, nil, nil)
 
 	validPath := filepath.Join(dir, "valid.pem")
-	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: pemTypeCertificate, Bytes: caDER})
 
 	err = os.WriteFile(validPath, pemBytes, 0600)
 	if err != nil {
@@ -3469,8 +3470,8 @@ func TestLoadRootPEMPool(t *testing.T) {
 	}
 }
 
-// TestFindIssuerFromTrustStore_FallbackRoots verifies that when opts.RootCAs is nil and platform
-// verification fails, findIssuerFromTrustStore retries with fallbackSystemRoots.
+// TestFindIssuerFromTrustStore_FallbackRoots verifies that untrusted certs failing with
+// UnknownAuthorityError do not trigger the macOS PEM bundle fallback.
 func TestFindIssuerFromTrustStore_FallbackRoots(t *testing.T) {
 	caCert, caKey, _ := createSignedTestCert(t, &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
@@ -3495,23 +3496,325 @@ func TestFindIssuerFromTrustStore_FallbackRoots(t *testing.T) {
 		fallbackSystemRoots = origFallback
 	}()
 
-	fallbackSystemRoots = func() *x509.CertPool {
-		return nil
-	}
-
-	if got := findIssuerFromTrustStore(leaf, CheckOptions{}); got != nil {
-		t.Fatalf("Expected nil when fallback returns nil, got %v", got)
-	}
-
+	called := false
 	fallbackPool := x509.NewCertPool()
 	fallbackPool.AddCert(caCert)
 
 	fallbackSystemRoots = func() *x509.CertPool {
+		called = true
 		return fallbackPool
 	}
 
 	got := findIssuerFromTrustStore(leaf, CheckOptions{})
-	if got == nil || !bytes.Equal(got.Raw, caCert.Raw) {
-		t.Fatalf("Expected fallback issuer %q, got %v", caCert.Subject.CommonName, got)
+	if got != nil {
+		t.Fatalf("Expected nil for untrusted leaf, got %v", got)
 	}
+
+	if called {
+		t.Fatal("Expected fallbackSystemRoots not to be called on UnknownAuthorityError")
+	}
+}
+
+// TestMacOSPolicyFallbackHelpers verifies isMacOSPolicyRejection and shouldUseDarwinPEMFallback.
+func TestMacOSPolicyFallbackHelpers(t *testing.T) {
+	policyErr := fmt.Errorf("x509: “Test CA” certificate is not standards compliant")
+
+	t.Run("isMacOSPolicyRejection", func(t *testing.T) {
+		cases := []struct {
+			name string
+			err  error
+			want bool
+		}{
+			{name: "nil error", err: nil, want: false},
+			{name: "UnknownAuthorityError", err: x509.UnknownAuthorityError{}, want: false},
+			{name: "CertificateInvalidError", err: x509.CertificateInvalidError{}, want: false},
+			{name: "HostnameError", err: x509.HostnameError{}, want: false},
+			{name: "generic error", err: fmt.Errorf("some other error"), want: false},
+			{name: "standards compliant error", err: policyErr, want: true},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := isMacOSPolicyRejection(tc.err); got != tc.want {
+					t.Errorf("isMacOSPolicyRejection(%v) = %v, want %v", tc.err, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("shouldUseDarwinPEMFallback", func(t *testing.T) {
+		origDarwin := isDarwin
+		defer func() {
+			isDarwin = origDarwin
+		}()
+
+		isDarwin = false
+
+		if shouldUseDarwinPEMFallback(nil, policyErr) {
+			t.Error("Expected false when isDarwin is false")
+		}
+
+		isDarwin = true
+
+		if !shouldUseDarwinPEMFallback(nil, policyErr) {
+			t.Error("Expected true on darwin with nil roots and policy error")
+		}
+
+		if shouldUseDarwinPEMFallback(nil, x509.UnknownAuthorityError{}) {
+			t.Error("Expected false on darwin with UnknownAuthorityError")
+		}
+
+		customPool := x509.NewCertPool()
+		if shouldUseDarwinPEMFallback(customPool, policyErr) {
+			t.Error("Expected false on darwin with custom RootCAs pool")
+		}
+
+		sysPool, err := x509.SystemCertPool()
+		if err != nil {
+			t.Skipf("SystemCertPool unavailable: %v", err)
+		}
+
+		if !shouldUseDarwinPEMFallback(sysPool, policyErr) {
+			t.Error("Expected true on darwin with SystemCertPool and policy error")
+		}
+	})
+}
+
+// TestCheckCertStatus_UnanchoredIntermediates verifies that an issuer present in Intermediates
+// is resolved for OCSP even when the chain is not anchored in RootCAs.
+func TestCheckCertStatus_UnanchoredIntermediates(t *testing.T) {
+	rootCert, rootKey, _ := createSignedTestCert(t, &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Private Root CA"},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		SubjectKeyId:          []byte{21, 22, 23},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}, nil, nil)
+
+	interCert, interKey, _ := createSignedTestCert(t, &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: "Private Intermediate CA"},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		SubjectKeyId:          []byte{24, 25, 26},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}, rootCert, rootKey)
+
+	interGoodOCSP := httptest.NewServer(newTestOCSPHandler(t, interCert, interKey, ocsp.Good))
+	defer interGoodOCSP.Close()
+
+	interRevokedOCSP := httptest.NewServer(newTestOCSPHandler(t, interCert, interKey, ocsp.Revoked))
+	defer interRevokedOCSP.Close()
+
+	rootGoodOCSP := httptest.NewServer(newTestOCSPHandler(t, rootCert, rootKey, ocsp.Good))
+	defer rootGoodOCSP.Close()
+
+	client, publicURLs := newMappedTestClient(map[string]*httptest.Server{
+		"inter-good-ocsp.example.test":    interGoodOCSP,
+		"inter-revoked-ocsp.example.test": interRevokedOCSP,
+		"root-good-ocsp.example.test":     rootGoodOCSP,
+	})
+
+	leafTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(3),
+		Subject:      pkix.Name{CommonName: "Private Leaf"},
+		NotBefore:    time.Now().Add(-24 * time.Hour),
+		NotAfter:     time.Now().Add(48 * time.Hour),
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		OCSPServer:   []string{publicURLs["inter-good-ocsp.example.test"]},
+	}
+	leafCert, _, _ := createSignedTestCert(t, leafTemplate, interCert, interKey)
+
+	interWithOCSP := *interCert
+	interWithOCSP.OCSPServer = []string{publicURLs["root-good-ocsp.example.test"]}
+	interWithOCSPCert, _, _ := createSignedTestCert(t, &interWithOCSP, rootCert, rootKey)
+
+	emptyRoots := x509.NewCertPool()
+
+	t.Run("leaf resolves unanchored intermediate issuer OCSP Good", func(t *testing.T) {
+		pool := x509.NewCertPool()
+		pool.AddCert(interCert)
+		pool.AddCert(rootCert)
+
+		status := CheckCertStatus(context.Background(), leafCert, CheckOptions{
+			HTTPClient:    client,
+			RootCAs:       emptyRoots,
+			Intermediates: pool,
+		})
+		if !status.IsValid {
+			t.Fatalf("Expected IsValid=true, got false (errors: %v)", status.Errors)
+		}
+
+		if status.OCSPStatus != ocspStatusGood {
+			t.Errorf("OCSPStatus = %q, want %q", status.OCSPStatus, ocspStatusGood)
+		}
+	})
+
+	t.Run("leaf resolves unanchored intermediate issuer OCSP Revoked", func(t *testing.T) {
+		revokedTemplate := *leafTemplate
+		revokedTemplate.SerialNumber = big.NewInt(4)
+		revokedTemplate.OCSPServer = []string{publicURLs["inter-revoked-ocsp.example.test"]}
+		revokedLeaf, _, _ := createSignedTestCert(t, &revokedTemplate, interCert, interKey)
+
+		pool := x509.NewCertPool()
+		pool.AddCert(interCert)
+		pool.AddCert(rootCert)
+
+		status := CheckCertStatus(context.Background(), revokedLeaf, CheckOptions{
+			HTTPClient:    client,
+			RootCAs:       emptyRoots,
+			Intermediates: pool,
+		})
+		if status.IsValid {
+			t.Fatal("Expected IsValid=false for revoked leaf, got true")
+		}
+
+		if !strings.Contains(status.OCSPStatus, "Revoked") {
+			t.Errorf("OCSPStatus = %q, want substring %q", status.OCSPStatus, "Revoked")
+		}
+	})
+
+	t.Run("intermediate resolves unanchored root issuer OCSP Good", func(t *testing.T) {
+		pool := x509.NewCertPool()
+		pool.AddCert(leafCert)
+		pool.AddCert(rootCert)
+
+		status := CheckCertStatus(context.Background(), interWithOCSPCert, CheckOptions{
+			HTTPClient:    client,
+			RootCAs:       emptyRoots,
+			Intermediates: pool,
+		})
+		if !status.IsValid {
+			t.Fatalf("Expected IsValid=true, got false (errors: %v)", status.Errors)
+		}
+
+		if status.OCSPStatus != ocspStatusGood {
+			t.Errorf("OCSPStatus = %q, want %q", status.OCSPStatus, ocspStatusGood)
+		}
+	})
+}
+
+// TestCheckCertStatus_AIAFetchFails_FallsBackToTrustStore verifies that when AIA issuer fetch
+// fails and ctx is not canceled, checkOCSPStatus falls back to RootCAs or Intermediates.
+func TestCheckCertStatus_AIAFetchFails_FallsBackToTrustStore(t *testing.T) {
+	rootCert, rootKey, _ := createSignedTestCert(t, &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "AIA Fallback Root CA"},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		SubjectKeyId:          []byte{31, 32, 33},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}, nil, nil)
+
+	failingAIA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "aia down", http.StatusInternalServerError)
+	}))
+	defer failingAIA.Close()
+
+	goodOCSP := httptest.NewServer(newTestOCSPHandler(t, rootCert, rootKey, ocsp.Good))
+	defer goodOCSP.Close()
+
+	revokedOCSP := httptest.NewServer(newTestOCSPHandler(t, rootCert, rootKey, ocsp.Revoked))
+	defer revokedOCSP.Close()
+
+	client, publicURLs := newMappedTestClient(map[string]*httptest.Server{
+		"fail-aia.example.test":     failingAIA,
+		"good-ocsp.example.test":    goodOCSP,
+		"revoked-ocsp.example.test": revokedOCSP,
+	})
+
+	roots := x509.NewCertPool()
+	roots.AddCert(rootCert)
+
+	goodLeaf, _, _ := createSignedTestCert(t, &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: "AIA Fallback Leaf Good"},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IssuingCertificateURL: []string{publicURLs["fail-aia.example.test"]},
+		OCSPServer:            []string{publicURLs["good-ocsp.example.test"]},
+	}, rootCert, rootKey)
+
+	revokedLeaf, _, _ := createSignedTestCert(t, &x509.Certificate{
+		SerialNumber:          big.NewInt(3),
+		Subject:               pkix.Name{CommonName: "AIA Fallback Leaf Revoked"},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(48 * time.Hour),
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IssuingCertificateURL: []string{publicURLs["fail-aia.example.test"]},
+		OCSPServer:            []string{publicURLs["revoked-ocsp.example.test"]},
+	}, rootCert, rootKey)
+
+	t.Run("falls back to RootCAs", func(t *testing.T) {
+		status := CheckCertStatus(context.Background(), goodLeaf, CheckOptions{
+			HTTPClient: client,
+			RootCAs:    roots,
+		})
+		if !status.IsValid {
+			t.Fatalf("Expected IsValid=true, got false (errors: %v)", status.Errors)
+		}
+
+		if status.Errors != nil {
+			t.Fatalf("Expected nil errors, got %v", status.Errors)
+		}
+
+		if status.OCSPStatus != ocspStatusGood {
+			t.Errorf("OCSPStatus = %q, want %q", status.OCSPStatus, ocspStatusGood)
+		}
+	})
+
+	t.Run("falls back to unanchored Intermediates OCSP Good", func(t *testing.T) {
+		status := CheckCertStatus(context.Background(), goodLeaf, CheckOptions{
+			HTTPClient:    client,
+			RootCAs:       x509.NewCertPool(),
+			Intermediates: roots,
+		})
+		if !status.IsValid {
+			t.Fatalf("Expected IsValid=true, got false (errors: %v)", status.Errors)
+		}
+
+		if status.OCSPStatus != ocspStatusGood {
+			t.Errorf("OCSPStatus = %q, want %q", status.OCSPStatus, ocspStatusGood)
+		}
+	})
+
+	t.Run("falls back to unanchored Intermediates OCSP Revoked", func(t *testing.T) {
+		status := CheckCertStatus(context.Background(), revokedLeaf, CheckOptions{
+			HTTPClient:    client,
+			RootCAs:       x509.NewCertPool(),
+			Intermediates: roots,
+		})
+		if status.IsValid {
+			t.Fatal("Expected IsValid=false for revoked cert, got true")
+		}
+
+		if !strings.Contains(status.OCSPStatus, "Revoked") {
+			t.Errorf("OCSPStatus = %q, want substring %q", status.OCSPStatus, "Revoked")
+		}
+	})
+
+	t.Run("skips fallback when parent context canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		status := CheckCertStatus(ctx, goodLeaf, CheckOptions{
+			HTTPClient: client,
+			RootCAs:    roots,
+		})
+		if status.IsValid {
+			t.Fatal("Expected IsValid=false when parent context is canceled, got true")
+		}
+
+		if len(status.Errors) == 0 || !strings.Contains(status.Errors[0], certUnreachable) {
+			t.Fatalf("Expected %q error, got %v", certUnreachable, status.Errors)
+		}
+	})
 }

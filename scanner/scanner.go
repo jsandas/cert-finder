@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -169,7 +170,7 @@ func (s *Scanner) CheckHost(ctx context.Context) error {
 		HTTPClient:        s.HTTPClient,
 		Timeout:           s.Timeout,
 		RootCAs:           s.RootCAs,
-		Intermediates:     buildIntermediatePool(state.PeerCertificates, 0),
+		Intermediates:     buildIntermediatePool(state.PeerCertificates, state.PeerCertificates[0]),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to process certificate: %v", err)
@@ -182,7 +183,7 @@ func (s *Scanner) CheckHost(ctx context.Context) error {
 
 	s.EntityCertificate.Fingerprint = hash
 
-	for i, cert := range state.PeerCertificates[1:] {
+	for _, cert := range state.PeerCertificates[1:] {
 		chainCert := CertificateInfo{
 			Certificate: cert,
 		}
@@ -192,7 +193,7 @@ func (s *Scanner) CheckHost(ctx context.Context) error {
 			HTTPClient:        s.HTTPClient,
 			Timeout:           s.Timeout,
 			RootCAs:           s.RootCAs,
-			Intermediates:     buildIntermediatePool(state.PeerCertificates, i+1),
+			Intermediates:     buildIntermediatePool(state.PeerCertificates, cert),
 		})
 		if err != nil {
 			return fmt.Errorf("failed to process chain certificate: %v", err)
@@ -242,7 +243,7 @@ func (s *Scanner) CheckPath(ctx context.Context) error {
 // them to the scanner's certificate list. Extracted to reduce complexity of
 // CheckPath and make per-file error handling clearer.
 func (s *Scanner) processCertFile(ctx context.Context, filePath string, certs []*x509.Certificate) {
-	for i, cert := range certs {
+	for _, cert := range certs {
 		certInfo := CertificateInfo{
 			Certificate: cert,
 		}
@@ -252,7 +253,7 @@ func (s *Scanner) processCertFile(ctx context.Context, filePath string, certs []
 			HTTPClient:        s.HTTPClient,
 			Timeout:           s.Timeout,
 			RootCAs:           s.RootCAs,
-			Intermediates:     buildIntermediatePool(certs, i),
+			Intermediates:     buildIntermediatePool(certs, cert),
 		})
 		if err != nil {
 			log.Printf("Failed to process certificate in file %s: %v", filePath, err)
@@ -265,7 +266,15 @@ func (s *Scanner) processCertFile(ctx context.Context, filePath string, certs []
 	log.Printf("Parsed certificates from file %s", filePath)
 }
 
-func buildIntermediatePool(certs []*x509.Certificate, excludeIdx int) *x509.CertPool {
+func isSameCert(a, b *x509.Certificate) bool {
+	if a == b {
+		return true
+	}
+
+	return a != nil && b != nil && len(a.Raw) > 0 && bytes.Equal(a.Raw, b.Raw)
+}
+
+func buildIntermediatePool(certs []*x509.Certificate, exclude *x509.Certificate) *x509.CertPool {
 	if len(certs) <= 1 {
 		return nil
 	}
@@ -273,8 +282,8 @@ func buildIntermediatePool(certs []*x509.Certificate, excludeIdx int) *x509.Cert
 	pool := x509.NewCertPool()
 	added := false
 
-	for i, cert := range certs {
-		if i == excludeIdx || cert == nil {
+	for _, cert := range certs {
+		if cert == nil || isSameCert(cert, exclude) {
 			continue
 		}
 
