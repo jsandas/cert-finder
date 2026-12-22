@@ -47,6 +47,14 @@ func TestNewScanner(t *testing.T) {
 			if s.Port != tt.wantPort {
 				t.Errorf("NewScanner().Port = %v, want %v", s.Port, tt.wantPort)
 			}
+
+			if s.HTTPClient == nil {
+				t.Fatal("NewScanner().HTTPClient = nil, want non-nil")
+			}
+
+			if s.HTTPClient.Timeout != 0 {
+				t.Errorf("NewScanner().HTTPClient.Timeout = %v, want 0", s.HTTPClient.Timeout)
+			}
 		})
 	}
 }

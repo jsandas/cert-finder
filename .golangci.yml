@@ -1,40 +1,60 @@
 version: "2"
-
-formatters:
-  enable:
-    - goimports
-  settings:
-    goimports:
-      local-prefixes:
-        - github.com/jsandas/cert-finder
-
 linters:
+  default: none
   enable:
-    - errcheck      # Check for unchecked errors
-    - govet         # Examine Go source code
-    - ineffassign   # Detect ineffectual assignments
-    - staticcheck   # Advanced static analysis
-    - unused        # Find unused code
-    - gosec         # Security-focused checks
-    - revive        # Fast, configurable linter
-
-  settings:
-    errcheck:
-      check-type-assertions: true
-
-    revive:
-      rules:
-        - name: exported
-          disabled: true
-
+    - asciicheck
+    - contextcheck
+    - dupl
+    - embeddedstructfieldcheck
+    - errcheck
+    - funcorder
+    - goconst
+    - gocritic
+    - gocyclo
+    - godot
+    - goheader
+    - goprintffuncname
+    - gosec
+    - govet
+    - ineffassign
+    - lll
+    - misspell
+    - nakedret
+    - noctx
+    - noinlineerr
+    - nolintlint
+    - rowserrcheck
+    - staticcheck
+    - unconvert
+    - unparam
+    - unused
+    - whitespace
+    - wsl_v5
   exclusions:
+    generated: lax
     presets:
-      - std-error-handling
+      - comments
       - common-false-positives
+      - legacy
+      - std-error-handling
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
     rules:
-      - source: 'TODO'
-        linters: [ godot ]
-      - path: '_test\.go'
+      # Exclude some linters from running on tests files.
+      - path: _test\.go
         linters:
+          - gocyclo
           - errcheck
+          - dupl
           - gosec
+  settings:
+    dupl:
+      threshold: 100
+    gocyclo:
+      min-complexity: 11
+    gosec:
+      excludes:
+        - G404 # Use of weak random number generator (math/rand instead of crypto/rand)
+        - G402 # Use of weak cryptographic primitives

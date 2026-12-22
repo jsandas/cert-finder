@@ -138,6 +138,7 @@ func TestCheckCertStatus(t *testing.T) {
 
 	// Setup mock PKCS#7 (.p7c) issuer server
 	p7cBytes := buildTestPKCS7DER(t, issuerBytes)
+
 	p7cIssuerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/pkcs7-mime")
 		w.Write(p7cBytes)
@@ -480,14 +481,6 @@ func TestCheckCertStatus_CustomHTTPClient(t *testing.T) {
 		w.Write(issuerBytes)
 	}))
 	defer issuerServer.Close()
-
-	// Setup mock PKCS#7 (.p7c) issuer server
-	p7cBytes := buildTestPKCS7DER(t, issuerBytes)
-	p7cIssuerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/pkcs7-mime")
-		w.Write(p7cBytes)
-	}))
-	defer p7cIssuerServer.Close()
 
 	routedClient, publicURLs := newMappedTestClient(map[string]*httptest.Server{
 		issuerCommonName: issuerServer,
@@ -1825,6 +1818,7 @@ func buildTestPKCS7DER(t *testing.T, certsDER ...[]byte) []byte {
 	}
 
 	oidData := asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 1}
+
 	contentInfoBytes, err := asn1.Marshal(struct {
 		ContentType asn1.ObjectIdentifier
 	}{ContentType: oidData})
@@ -1983,6 +1977,7 @@ func TestGetIssuerCert_PKCS7(t *testing.T) {
 	multiDER := buildTestPKCS7DER(t, wrongDER, issuerDER)
 	pemP7 := pem.EncodeToMemory(&pem.Block{Type: "PKCS7", Bytes: multiDER})
 	berIndef := buildTestPKCS7BERIndefinite(wrongDER, issuerDER)
+	mixedBER := buildTestPKCS7MixedBER(t, wrongDER, issuerDER)
 
 	tests := []struct {
 		name    string
@@ -1992,6 +1987,7 @@ func TestGetIssuerCert_PKCS7(t *testing.T) {
 		{name: "multi-cert DER p7c", payload: multiDER},
 		{name: "PEM-wrapped PKCS7", payload: pemP7},
 		{name: "BER indefinite-length p7c", payload: berIndef},
+		{name: "definite outer with indefinite inner BER p7c", payload: mixedBER},
 	}
 
 	for _, tt := range tests {
@@ -2066,6 +2062,8 @@ func TestParsePKCS7Certs_ErrorCases(t *testing.T) {
 	}
 
 	emptyCerts := buildTestPKCS7DER(t)
+	_, issuerDER := createTestCA(t, "Trailing Bytes CA", []byte{1, 2, 3})
+	validWithTrailing := append(buildTestPKCS7DER(t, issuerDER), 0x00)
 
 	tests := []struct {
 		name string
@@ -2077,6 +2075,7 @@ func TestParsePKCS7Certs_ErrorCases(t *testing.T) {
 		{name: "truncated BER", data: []byte{0x30, 0x80, 0x06, 0x02, 0x2a}},
 		{name: "primitive indefinite length", data: []byte{0x04, 0x80, 0x00, 0x00}},
 		{name: "trailing bytes", data: []byte{0x30, 0x00, 0x00}},
+		{name: "valid DER PKCS7 with trailing bytes", data: validWithTrailing},
 	}
 
 	for _, tt := range tests {
@@ -2087,4 +2086,525 @@ func TestParsePKCS7Certs_ErrorCases(t *testing.T) {
 			}
 		})
 	}
+}
+
+func buildTestPKCS7MixedBER(t *testing.T, certsDER ...[]byte) []byte {
+	t.Helper()
+
+	oidDataDER, err := asn1.Marshal(asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 1})
+	if err != nil {
+		t.Fatalf("Failed to marshal data OID: %v", err)
+	}
+
+	versionDER, err := asn1.Marshal(1)
+	if err != nil {
+		t.Fatalf("Failed to marshal version: %v", err)
+	}
+
+	var certsContent []byte
+	for _, c := range certsDER {
+		certsContent = append(certsContent, c...)
+	}
+
+	var signedDataBuf bytes.Buffer
+	// SignedData SEQUENCE (indefinite length) inside a definite-length ContentInfo.
+	signedDataBuf.Write([]byte{0x30, 0x80})
+	signedDataBuf.Write(versionDER)
+	signedDataBuf.Write([]byte{0x31, 0x00})
+	signedDataBuf.Write([]byte{0x30, 0x80})
+	signedDataBuf.Write(oidDataDER)
+	signedDataBuf.Write([]byte{0x00, 0x00})
+	signedDataBuf.Write([]byte{0xa0, 0x80})
+	signedDataBuf.Write(certsContent)
+	signedDataBuf.Write([]byte{0x00, 0x00})
+	signedDataBuf.Write([]byte{0x31, 0x00})
+	signedDataBuf.Write([]byte{0x00, 0x00})
+
+	envelope := struct {
+		ContentType asn1.ObjectIdentifier
+		Content     asn1.RawValue
+	}{
+		ContentType: oidPKCS7SignedData,
+		Content: asn1.RawValue{
+			Class:      asn1.ClassContextSpecific,
+			Tag:        0,
+			IsCompound: true,
+			Bytes:      signedDataBuf.Bytes(),
+		},
+	}
+
+	out, err := asn1.Marshal(envelope)
+	if err != nil {
+		t.Fatalf("Failed to marshal mixed BER ContentInfo: %v", err)
+	}
+
+	return out
+}
+
+func createTestIssuerAndLeaf(t *testing.T, ski []byte) (*x509.Certificate, *ecdsa.PrivateKey, []byte) {
+	t.Helper()
+
+	issuerKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("Failed to generate issuer key: %v", err)
+	}
+
+	issuerTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Test Timeout Issuer CA"},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
+		SubjectKeyId:          ski,
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+
+	issuerBytes, err := x509.CreateCertificate(
+		rand.Reader,
+		issuerTemplate,
+		issuerTemplate,
+		&issuerKey.PublicKey,
+		issuerKey,
+	)
+	if err != nil {
+		t.Fatalf("Failed to create issuer certificate: %v", err)
+	}
+
+	issuerCert, err := x509.ParseCertificate(issuerBytes)
+	if err != nil {
+		t.Fatalf("Failed to parse issuer certificate: %v", err)
+	}
+
+	return issuerCert, issuerKey, issuerBytes
+}
+
+func newSlowOrFastHandler(delay time.Duration, contentType string, body []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+				return
+			}
+		}
+
+		w.Header().Set("Content-Type", contentType)
+		w.Write(body)
+	}
+}
+
+// TestCheckCertStatus_PerRequestTimeout_ConsecutiveStages verifies that consecutive AIA, OCSP,
+// and CRL requests whose combined duration exceeds CheckOptions.Timeout all succeed when each
+// individual request completes within CheckOptions.Timeout.
+func TestCheckCertStatus_PerRequestTimeout_ConsecutiveStages(t *testing.T) {
+	issuerCert, issuerKey, issuerBytes := createTestIssuerAndLeaf(t, []byte{1, 2, 3})
+
+	ocspBytes, err := ocsp.CreateResponse(issuerCert, issuerCert, ocsp.Response{
+		Status:       ocsp.Good,
+		SerialNumber: big.NewInt(100),
+		ThisUpdate:   time.Now(),
+		NextUpdate:   time.Now().Add(24 * time.Hour),
+	}, issuerKey)
+	if err != nil {
+		t.Fatalf("Failed to create OCSP response: %v", err)
+	}
+
+	crlBytes, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+		Number:     big.NewInt(1),
+		ThisUpdate: time.Now(),
+		NextUpdate: time.Now().Add(24 * time.Hour),
+	}, issuerCert, issuerKey)
+	if err != nil {
+		t.Fatalf("Failed to create CRL: %v", err)
+	}
+
+	const stageDelay = 60 * time.Millisecond
+
+	issuerServer := httptest.NewServer(newSlowOrFastHandler(stageDelay, "application/x-x509-ca-cert", issuerBytes))
+	defer issuerServer.Close()
+
+	ocspServer := httptest.NewServer(newSlowOrFastHandler(stageDelay, "application/ocsp-response", ocspBytes))
+	defer ocspServer.Close()
+
+	crlServer := httptest.NewServer(newSlowOrFastHandler(stageDelay, "application/pkix-crl", crlBytes))
+	defer crlServer.Close()
+
+	client, publicURLs := newMappedTestClient(map[string]*httptest.Server{
+		issuerCommonName: issuerServer,
+		ocspCommonName:   ocspServer,
+		crlCommonName:    crlServer,
+	})
+
+	cert := &x509.Certificate{
+		SerialNumber:          big.NewInt(100),
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IssuingCertificateURL: []string{publicURLs[issuerCommonName]},
+		AuthorityKeyId:        []byte{1, 2, 3},
+		OCSPServer:            []string{publicURLs[ocspCommonName]},
+		CRLDistributionPoints: []string{publicURLs[crlCommonName]},
+	}
+
+	// Total elapsed time is ~180ms (> 150ms), while each request is ~60ms (< 150ms).
+	status := CheckCertStatus(context.Background(), cert, CheckOptions{
+		HTTPClient: client,
+		Timeout:    150 * time.Millisecond,
+	})
+	if !status.IsValid {
+		t.Fatalf("Expected IsValid=true, got false (errors: %v)", status.Errors)
+	}
+
+	if len(status.Errors) != 0 {
+		t.Fatalf("Expected no errors, got %v", status.Errors)
+	}
+
+	if status.OCSPStatus != ocspStatusGood {
+		t.Errorf("OCSPStatus = %q, want %q", status.OCSPStatus, ocspStatusGood)
+	}
+
+	if status.CRLStatus != crlStatusGood {
+		t.Errorf("CRLStatus = %q, want %q", status.CRLStatus, crlStatusGood)
+	}
+}
+
+// TestCheckCertStatus_PerRequestTimeout_URLFallback verifies that when the first URL for AIA,
+// OCSP, or CRL times out, the second URL still receives a fresh timeout budget and succeeds.
+func TestCheckCertStatus_PerRequestTimeout_URLFallback(t *testing.T) {
+	issuerCert, issuerKey, issuerBytes := createTestIssuerAndLeaf(t, []byte{1, 2, 3})
+
+	ocspBytes, err := ocsp.CreateResponse(issuerCert, issuerCert, ocsp.Response{
+		Status:       ocsp.Good,
+		SerialNumber: big.NewInt(100),
+		ThisUpdate:   time.Now(),
+		NextUpdate:   time.Now().Add(24 * time.Hour),
+	}, issuerKey)
+	if err != nil {
+		t.Fatalf("Failed to create OCSP response: %v", err)
+	}
+
+	crlBytes, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+		Number:     big.NewInt(1),
+		ThisUpdate: time.Now(),
+		NextUpdate: time.Now().Add(24 * time.Hour),
+	}, issuerCert, issuerKey)
+	if err != nil {
+		t.Fatalf("Failed to create CRL: %v", err)
+	}
+
+	const slowDelay = 200 * time.Millisecond
+
+	slowIssuer := httptest.NewServer(newSlowOrFastHandler(slowDelay, "application/x-x509-ca-cert", issuerBytes))
+	defer slowIssuer.Close()
+
+	fastIssuer := httptest.NewServer(newSlowOrFastHandler(0, "application/x-x509-ca-cert", issuerBytes))
+	defer fastIssuer.Close()
+
+	slowOCSP := httptest.NewServer(newSlowOrFastHandler(slowDelay, "application/ocsp-response", ocspBytes))
+	defer slowOCSP.Close()
+
+	fastOCSP := httptest.NewServer(newSlowOrFastHandler(0, "application/ocsp-response", ocspBytes))
+	defer fastOCSP.Close()
+
+	slowCRL := httptest.NewServer(newSlowOrFastHandler(slowDelay, "application/pkix-crl", crlBytes))
+	defer slowCRL.Close()
+
+	fastCRL := httptest.NewServer(newSlowOrFastHandler(0, "application/pkix-crl", crlBytes))
+	defer fastCRL.Close()
+
+	client, publicURLs := newMappedTestClient(map[string]*httptest.Server{
+		"slow-issuer.example.test": slowIssuer,
+		"fast-issuer.example.test": fastIssuer,
+		"slow-ocsp.example.test":   slowOCSP,
+		"fast-ocsp.example.test":   fastOCSP,
+		"slow-crl.example.test":    slowCRL,
+		"fast-crl.example.test":    fastCRL,
+	})
+
+	cert := &x509.Certificate{
+		SerialNumber: big.NewInt(100),
+		NotBefore:    time.Now().Add(-24 * time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		IssuingCertificateURL: []string{
+			publicURLs["slow-issuer.example.test"],
+			publicURLs["fast-issuer.example.test"],
+		},
+		AuthorityKeyId: []byte{1, 2, 3},
+		OCSPServer: []string{
+			publicURLs["slow-ocsp.example.test"],
+			publicURLs["fast-ocsp.example.test"],
+		},
+		CRLDistributionPoints: []string{
+			publicURLs["slow-crl.example.test"],
+			publicURLs["fast-crl.example.test"],
+		},
+	}
+
+	status := CheckCertStatus(context.Background(), cert, CheckOptions{
+		HTTPClient: client,
+		Timeout:    40 * time.Millisecond,
+	})
+	if !status.IsValid {
+		t.Fatalf("Expected IsValid=true after fallback, got false (errors: %v)", status.Errors)
+	}
+
+	if len(status.Errors) != 0 {
+		t.Fatalf("Expected no errors after fallback, got %v", status.Errors)
+	}
+
+	if status.OCSPStatus != ocspStatusGood {
+		t.Errorf("OCSPStatus = %q, want %q", status.OCSPStatus, ocspStatusGood)
+	}
+
+	if status.CRLStatus != crlStatusGood {
+		t.Errorf("CRLStatus = %q, want %q", status.CRLStatus, crlStatusGood)
+	}
+}
+
+// TestCheckCertStatus_ParentContextDeadline verifies that a shorter parent context deadline
+// still cancels outbound checks even when CheckOptions.Timeout is much larger.
+func TestCheckCertStatus_ParentContextDeadline(t *testing.T) {
+	_, _, issuerBytes := createTestIssuerAndLeaf(t, []byte{1, 2, 3})
+
+	slowServer := httptest.NewServer(newSlowOrFastHandler(250*time.Millisecond, "application/x-x509-ca-cert", issuerBytes))
+	defer slowServer.Close()
+
+	client, publicURLs := newMappedTestClient(map[string]*httptest.Server{
+		"slow-parent.example.test": slowServer,
+	})
+
+	cert := &x509.Certificate{
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		IssuingCertificateURL: []string{publicURLs["slow-parent.example.test"]},
+		AuthorityKeyId:        []byte{1, 2, 3},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+
+	status := CheckCertStatus(ctx, cert, CheckOptions{
+		HTTPClient: client,
+		Timeout:    5 * time.Second,
+	})
+	if status.IsValid {
+		t.Fatal("Expected IsValid=false when parent context expires, got true")
+	}
+
+	if len(status.Errors) == 0 || !strings.Contains(status.Errors[0], certUnreachable) {
+		t.Fatalf("Expected %q error, got %v", certUnreachable, status.Errors)
+	}
+}
+
+// TestCheckCertStatus_NoAIA_StillChecksCRL verifies that certificates without AIA CA issuer URLs
+// still have CRL distribution points checked, including flagging revoked certificates.
+func TestCheckCertStatus_NoAIA_StillChecksCRL(t *testing.T) {
+	issuerCert, issuerKey, _ := createTestIssuerAndLeaf(t, []byte{1, 2, 3})
+
+	goodCRLBytes, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+		Number:     big.NewInt(1),
+		ThisUpdate: time.Now(),
+		NextUpdate: time.Now().Add(24 * time.Hour),
+	}, issuerCert, issuerKey)
+	if err != nil {
+		t.Fatalf("Failed to create good CRL: %v", err)
+	}
+
+	revokedSerial := big.NewInt(77)
+
+	revokedCRLBytes, err := x509.CreateRevocationList(rand.Reader, &x509.RevocationList{
+		Number:     big.NewInt(2),
+		ThisUpdate: time.Now(),
+		NextUpdate: time.Now().Add(24 * time.Hour),
+		RevokedCertificateEntries: []x509.RevocationListEntry{
+			{SerialNumber: revokedSerial, RevocationTime: time.Now()},
+		},
+	}, issuerCert, issuerKey)
+	if err != nil {
+		t.Fatalf("Failed to create revoked CRL: %v", err)
+	}
+
+	goodCRLServer := httptest.NewServer(newSlowOrFastHandler(0, "application/pkix-crl", goodCRLBytes))
+	defer goodCRLServer.Close()
+
+	revokedCRLServer := httptest.NewServer(newSlowOrFastHandler(0, "application/pkix-crl", revokedCRLBytes))
+	defer revokedCRLServer.Close()
+
+	client, publicURLs := newMappedTestClient(map[string]*httptest.Server{
+		"good-crl.example.test":    goodCRLServer,
+		"revoked-crl.example.test": revokedCRLServer,
+	})
+
+	t.Run("good CRL", func(t *testing.T) {
+		cert := &x509.Certificate{
+			SerialNumber:          revokedSerial,
+			NotBefore:             time.Now().Add(-24 * time.Hour),
+			NotAfter:              time.Now().Add(24 * time.Hour),
+			CRLDistributionPoints: []string{publicURLs["good-crl.example.test"]},
+		}
+
+		status := CheckCertStatus(context.Background(), cert, CheckOptions{HTTPClient: client})
+		if !status.IsValid {
+			t.Fatalf("Expected IsValid=true, got false (errors: %v)", status.Errors)
+		}
+
+		if status.OCSPStatus != certNoAIA {
+			t.Errorf("OCSPStatus = %q, want %q", status.OCSPStatus, certNoAIA)
+		}
+
+		if status.CRLStatus != crlStatusGood {
+			t.Errorf("CRLStatus = %q, want %q", status.CRLStatus, crlStatusGood)
+		}
+	})
+
+	t.Run("revoked CRL", func(t *testing.T) {
+		cert := &x509.Certificate{
+			SerialNumber:          revokedSerial,
+			NotBefore:             time.Now().Add(-24 * time.Hour),
+			NotAfter:              time.Now().Add(24 * time.Hour),
+			CRLDistributionPoints: []string{publicURLs["revoked-crl.example.test"]},
+		}
+
+		status := CheckCertStatus(context.Background(), cert, CheckOptions{HTTPClient: client})
+		if status.IsValid {
+			t.Fatal("Expected IsValid=false for revoked cert without AIA, got true")
+		}
+
+		if status.OCSPStatus != certNoAIA {
+			t.Errorf("OCSPStatus = %q, want %q", status.OCSPStatus, certNoAIA)
+		}
+
+		if !strings.Contains(status.CRLStatus, "Revoked") {
+			t.Errorf("CRLStatus = %q, want substring %q", status.CRLStatus, "Revoked")
+		}
+	})
+}
+
+// TestFindIssuerCert_EmptyAuthorityKeyID verifies that an empty AuthorityKeyId does not falsely
+// match an unrelated certificate with an empty SubjectKeyId, and instead matches via signature
+// verification or RawIssuer/RawSubject equality.
+func TestFindIssuerCert_EmptyAuthorityKeyID(t *testing.T) {
+	wrongCA, _ := createTestCA(t, "Unrelated CA", nil)
+
+	issuerKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("Failed to generate issuer key: %v", err)
+	}
+
+	issuerTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Actual CA"},
+		NotBefore:             time.Now().Add(-24 * time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+
+	issuerDER, err := x509.CreateCertificate(
+		rand.Reader,
+		issuerTemplate,
+		issuerTemplate,
+		&issuerKey.PublicKey,
+		issuerKey,
+	)
+	if err != nil {
+		t.Fatalf("Failed to create issuer cert: %v", err)
+	}
+
+	realIssuer, err := x509.ParseCertificate(issuerDER)
+	if err != nil {
+		t.Fatalf("Failed to parse issuer cert: %v", err)
+	}
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("Failed to generate leaf key: %v", err)
+	}
+
+	leafTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "Leaf Without AKI"},
+		NotBefore:    time.Now().Add(-24 * time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+	}
+
+	leafDER, err := x509.CreateCertificate(
+		rand.Reader,
+		leafTemplate,
+		realIssuer,
+		&leafKey.PublicKey,
+		issuerKey,
+	)
+	if err != nil {
+		t.Fatalf("Failed to create leaf cert: %v", err)
+	}
+
+	leaf, err := x509.ParseCertificate(leafDER)
+	if err != nil {
+		t.Fatalf("Failed to parse leaf cert: %v", err)
+	}
+
+	// Ensure AuthorityKeyId is empty to exercise the fallback path.
+	leaf.AuthorityKeyId = nil
+
+	if got := findIssuerCert(leaf, []*x509.Certificate{wrongCA}); got != nil {
+		t.Fatalf("Expected nil for unrelated CA with empty SKI, got %q", got.Subject.CommonName)
+	}
+
+	got := findIssuerCert(leaf, []*x509.Certificate{wrongCA, realIssuer})
+	if got == nil || !bytes.Equal(got.Raw, realIssuer.Raw) {
+		t.Fatalf("Expected actual issuer %q, got %v", realIssuer.Subject.CommonName, got)
+	}
+
+	// Also verify RawIssuer == RawSubject fallback when Raw is absent.
+	dnOnlyLeaf := &x509.Certificate{RawIssuer: realIssuer.RawSubject}
+
+	got = findIssuerCert(dnOnlyLeaf, []*x509.Certificate{wrongCA, realIssuer})
+	if got == nil || !bytes.Equal(got.Raw, realIssuer.Raw) {
+		t.Fatalf("Expected RawIssuer/RawSubject fallback to match %q, got %v", realIssuer.Subject.CommonName, got)
+	}
+}
+
+// TestReadHTTPResponseBody_Errors verifies that non-200 HTTP responses and oversized bodies are rejected.
+func TestReadHTTPResponseBody_Errors(t *testing.T) {
+	t.Run("non-200 status", func(t *testing.T) {
+		resp := &http.Response{
+			StatusCode: http.StatusNotFound,
+			Body:       io.NopCloser(strings.NewReader("not found")),
+		}
+
+		_, err := readHTTPResponseBody(resp, 1024)
+		if err == nil || !strings.Contains(err.Error(), "unexpected HTTP status 404") {
+			t.Fatalf("Expected unexpected HTTP status 404 error, got %v", err)
+		}
+	})
+
+	t.Run("body exceeds limit", func(t *testing.T) {
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("123456")),
+		}
+
+		_, err := readHTTPResponseBody(resp, 5)
+		if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+			t.Fatalf("Expected exceeds maximum size error, got %v", err)
+		}
+	})
+
+	t.Run("fetchIssuerURL rejects 404", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "missing", http.StatusNotFound)
+		}))
+		defer server.Close()
+
+		client, publicURLs := newMappedTestClient(map[string]*httptest.Server{
+			"missing-issuer.example.test": server,
+		})
+
+		_, err := fetchIssuerURL(context.Background(), client, publicURLs["missing-issuer.example.test"])
+		if err == nil || !strings.Contains(err.Error(), "unexpected HTTP status 404") {
+			t.Fatalf("Expected unexpected HTTP status 404 error, got %v", err)
+		}
+	})
 }

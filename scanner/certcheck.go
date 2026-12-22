@@ -20,12 +20,15 @@ import (
 
 // Additional certificate validation error constants.
 const (
-	ocspExpired       = "OCSP response has expired"
-	crlExpired        = "CRL has expired"
-	ocspStatusUnknown = "Unknown"
-	ocspStatusGood    = "Good"
-	crlStatusGood     = "Good"
-	maxBERDepth       = 64
+	ocspExpired        = "OCSP response has expired"
+	crlExpired         = "CRL has expired"
+	ocspStatusUnknown  = "Unknown"
+	ocspStatusGood     = "Good"
+	crlStatusGood      = "Good"
+	maxBERDepth        = 64
+	maxIssuerBodyBytes = 1 << 20
+	maxOCSPBodyBytes   = 1 << 20
+	maxCRLBodyBytes    = 64 << 20
 )
 
 var (
@@ -57,10 +60,38 @@ type CertStatus struct {
 }
 
 // CheckOptions holds optional parameters for status checks.
+// Timeout specifies the per-request timeout applied to each individual outbound
+// HTTP attempt (including DNS resolution, round-trip, and body read).
+// To bound the overall duration of CheckCertStatus, pass a context with a deadline.
 type CheckOptions struct {
 	IncludeStatusData bool
 	HTTPClient        *http.Client
 	Timeout           time.Duration
+}
+
+func withRequestTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout > 0 {
+		return context.WithTimeout(ctx, timeout)
+	}
+
+	return ctx, func() {}
+}
+
+func readHTTPResponseBody(resp *http.Response, maxBytes int64) ([]byte, error) {
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+
+	if int64(len(body)) > maxBytes {
+		return nil, fmt.Errorf("response body exceeds maximum size of %d bytes", maxBytes)
+	}
+
+	return body, nil
 }
 
 func validateOutboundURL(ctx context.Context, urlStr string) (*url.URL, error) {
@@ -204,6 +235,15 @@ func httpPost(
 // When a certificate has no CA issuer URLs (such as a self-signed root CA),
 // it returns (nil, nil).
 func getIssuerCert(ctx context.Context, client *http.Client, cert *x509.Certificate) (*x509.Certificate, error) {
+	return getIssuerCertWithTimeout(ctx, client, cert, 0)
+}
+
+func getIssuerCertWithTimeout(
+	ctx context.Context,
+	client *http.Client,
+	cert *x509.Certificate,
+	timeout time.Duration,
+) (*x509.Certificate, error) {
 	if len(cert.IssuingCertificateURL) == 0 {
 		return nil, nil
 	}
@@ -212,7 +252,11 @@ func getIssuerCert(ctx context.Context, client *http.Client, cert *x509.Certific
 	var lastErr error
 
 	for _, issuerURL := range cert.IssuingCertificateURL {
-		body, err := fetchIssuerURL(ctx, client, issuerURL)
+		reqCtx, cancel := withRequestTimeout(ctx, timeout)
+		body, err := fetchIssuerURL(reqCtx, client, issuerURL)
+
+		cancel()
+
 		if err != nil {
 			lastErr = err
 			continue
@@ -244,7 +288,7 @@ func fetchIssuerURL(ctx context.Context, client *http.Client, issuerURL string) 
 	}
 	defer resp.Body.Close()
 
-	return io.ReadAll(resp.Body)
+	return readHTTPResponseBody(resp, maxIssuerBodyBytes)
 }
 
 // parseIssuerCerts parses issuer certificate candidates from DER, PEM, or PKCS#7 (.p7c) data.
@@ -267,7 +311,7 @@ func parseIssuerCerts(body []byte) ([]*x509.Certificate, error) {
 		return certs, nil
 	}
 
-	return nil, fmt.Errorf("failed to parse issuer certificate (DER: %v; PKCS#7: %v)", derErr, p7Err)
+	return nil, fmt.Errorf("failed to parse issuer certificate (DER: %v; PEM: %v; PKCS#7: %v)", derErr, pemErr, p7Err)
 }
 
 // parsePEMIssuerCerts parses CERTIFICATE and PKCS7 blocks from PEM data.
@@ -309,10 +353,23 @@ func parsePEMIssuerCerts(data []byte) ([]*x509.Certificate, error) {
 	return certs, nil
 }
 
-// findIssuerCert returns the first candidate whose SubjectKeyId matches cert's AuthorityKeyId.
+// findIssuerCert returns the first candidate matching cert's issuer identity.
+// When AuthorityKeyId is present, it matches against SubjectKeyId; otherwise it
+// falls back to signature verification or RawIssuer/RawSubject equality so empty
+// key identifiers do not falsely match unrelated certificates.
 func findIssuerCert(cert *x509.Certificate, candidates []*x509.Certificate) *x509.Certificate {
+	if len(cert.AuthorityKeyId) > 0 {
+		for _, candidate := range candidates {
+			if bytes.Equal(cert.AuthorityKeyId, candidate.SubjectKeyId) {
+				return candidate
+			}
+		}
+
+		return nil
+	}
+
 	for _, candidate := range candidates {
-		if bytes.Equal(cert.AuthorityKeyId, candidate.SubjectKeyId) {
+		if isFallbackIssuerMatch(cert, candidate) {
 			return candidate
 		}
 	}
@@ -320,9 +377,19 @@ func findIssuerCert(cert *x509.Certificate, candidates []*x509.Certificate) *x50
 	return nil
 }
 
+func isFallbackIssuerMatch(cert, candidate *x509.Certificate) bool {
+	if len(cert.Raw) > 0 && cert.CheckSignatureFrom(candidate) == nil {
+		return true
+	}
+
+	return len(cert.RawIssuer) > 0 && bytes.Equal(cert.RawIssuer, candidate.RawSubject)
+}
+
 // parsePKCS7Certs extracts X.509 certificates from a DER- or BER-encoded PKCS#7 SignedData envelope.
 func parsePKCS7Certs(data []byte) ([]*x509.Certificate, error) {
-	contentInfo, err := unmarshalPKCS7ContentInfo(data)
+	var contentInfo pkcs7ContentInfo
+
+	err := unmarshalASN1WithBERFallback(data, &contentInfo)
 	if err != nil {
 		return nil, err
 	}
@@ -333,7 +400,7 @@ func parsePKCS7Certs(data []byte) ([]*x509.Certificate, error) {
 
 	var signedData pkcs7SignedData
 
-	_, err = asn1.Unmarshal(contentInfo.Content.Bytes, &signedData)
+	err = unmarshalASN1WithBERFallback(contentInfo.Content.Bytes, &signedData)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse PKCS#7 SignedData: %v", err)
 	}
@@ -354,23 +421,33 @@ func parsePKCS7Certs(data []byte) ([]*x509.Certificate, error) {
 	return certs, nil
 }
 
-// unmarshalPKCS7ContentInfo unmarshals a PKCS#7 ContentInfo structure, falling back to BER-to-DER conversion.
-func unmarshalPKCS7ContentInfo(data []byte) (pkcs7ContentInfo, error) {
-	var contentInfo pkcs7ContentInfo
-
-	_, err := asn1.Unmarshal(data, &contentInfo)
+// unmarshalASN1WithBERFallback unmarshals DER-encoded ASN.1 data, rejecting trailing bytes,
+// and falls back to BER-to-DER conversion if standard ASN.1 decoding fails.
+func unmarshalASN1WithBERFallback(data []byte, val any) error {
+	rest, err := asn1.Unmarshal(data, val)
 	if err == nil {
-		return contentInfo, nil
+		if len(rest) != 0 {
+			return fmt.Errorf("trailing bytes after ASN.1 element")
+		}
+
+		return nil
 	}
 
 	derData, berErr := berToDER(data)
 	if berErr != nil {
-		return contentInfo, err
+		return fmt.Errorf("%v (BER fallback: %v)", err, berErr)
 	}
 
-	_, err = asn1.Unmarshal(derData, &contentInfo)
+	rest, err = asn1.Unmarshal(derData, val)
+	if err != nil {
+		return err
+	}
 
-	return contentInfo, err
+	if len(rest) != 0 {
+		return fmt.Errorf("trailing bytes after ASN.1 element")
+	}
+
+	return nil
 }
 
 // berToDER converts a BER-encoded ASN.1 element (including indefinite-length encodings) to DER.
@@ -595,14 +672,8 @@ func CheckCertStatus(ctx context.Context, cert *x509.Certificate, opts CheckOpti
 		return status
 	}
 
-	// Get issuer certificate
-	ctx1 := ctx
-	if opts.Timeout > 0 {
-		var cancel1 context.CancelFunc
-		ctx1, cancel1 = context.WithTimeout(ctx, opts.Timeout)
-		defer cancel1()
-	}
-	issuerCert, err := getIssuerCert(ctx1, opts.HTTPClient, cert)
+	// Get issuer certificate.
+	issuerCert, err := getIssuerCertWithTimeout(ctx, opts.HTTPClient, cert, opts.Timeout)
 	if err != nil {
 		status.IsValid = false
 		status.Errors = append(status.Errors, fmt.Sprintf("%s: %v", certUnreachable, err))
@@ -611,34 +682,19 @@ func CheckCertStatus(ctx context.Context, cert *x509.Certificate, opts CheckOpti
 		return status
 	}
 
-	// No AIA URLs (e.g., self-signed root CA): cannot check OCSP or CRL against an issuer.
+	// No AIA URLs (e.g., self-signed root CA): cannot check OCSP without an issuer,
+	// but still check CRL distribution points if present.
 	if issuerCert == nil {
 		status.OCSPStatus = certNoAIA
-		status.CRLStatus = certNoAIA
-
-		return status
+	} else {
+		err = checkOCSP(ctx, cert, issuerCert, status, opts)
+		if err != nil {
+			status.Errors = append(status.Errors, fmt.Sprintf("%s : %v", certUnreachableOCSP, err))
+		}
 	}
 
-	// Check OCSP status
-	ctx2 := ctx
-	if opts.Timeout > 0 {
-		var cancel2 context.CancelFunc
-		ctx2, cancel2 = context.WithTimeout(ctx, opts.Timeout)
-		defer cancel2()
-	}
-	err = checkOCSP(ctx2, cert, issuerCert, status, opts)
-	if err != nil {
-		status.Errors = append(status.Errors, fmt.Sprintf("%s : %v", certUnreachableOCSP, err))
-	}
-
-	// Check CRL status
-	ctx3 := ctx
-	if opts.Timeout > 0 {
-		var cancel3 context.CancelFunc
-		ctx3, cancel3 = context.WithTimeout(ctx, opts.Timeout)
-		defer cancel3()
-	}
-	err = checkCRL(ctx3, cert, status, opts)
+	// Check CRL status.
+	err = checkCRL(ctx, cert, status, opts)
 	if err != nil {
 		status.Errors = append(status.Errors, fmt.Sprintf("%s : %v", certUnreachableCRL, err))
 	}
@@ -677,7 +733,7 @@ func fetchOCSPResponse(
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readHTTPResponseBody(resp, maxOCSPBodyBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -708,12 +764,15 @@ func checkOCSP(ctx context.Context, cert *x509.Certificate, issuerCert *x509.Cer
 		return fmt.Errorf("failed to create OCSP request: %v", err)
 	}
 
-	// Try each OCSP server
-	// Try each OCSP server
+	// Try each OCSP server.
 	var lastErr error
 
 	for _, server := range cert.OCSPServer {
-		response, err := fetchOCSPResponse(ctx, server, ocspRequest, issuerCert, opts.HTTPClient)
+		reqCtx, cancel := withRequestTimeout(ctx, opts.Timeout)
+		response, err := fetchOCSPResponse(reqCtx, server, ocspRequest, issuerCert, opts.HTTPClient)
+
+		cancel()
+
 		if err != nil {
 			lastErr = err
 			continue
@@ -735,7 +794,7 @@ func fetchCRL(ctx context.Context, client *http.Client, crlDP string) (*x509.Rev
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readHTTPResponseBody(resp, maxCRLBodyBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -797,7 +856,11 @@ func checkCRL(ctx context.Context, cert *x509.Certificate, status *CertStatus, o
 			return nil
 		}
 
-		crl, err := fetchCRL(ctx, opts.HTTPClient, crlDP)
+		reqCtx, cancel := withRequestTimeout(ctx, opts.Timeout)
+		crl, err := fetchCRL(reqCtx, opts.HTTPClient, crlDP)
+
+		cancel()
+
 		if err != nil {
 			lastErr = err
 			continue
