@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -19,14 +20,33 @@ import (
 
 // Additional certificate validation error constants.
 const (
-	ocspExpired       = "OCSP response has expired"
-	crlExpired        = "CRL has expired"
-	ocspStatusUnknown = "Unknown"
-	ocspStatusGood    = "Good"
-	crlStatusGood     = "Good"
+	ocspExpired        = "OCSP response has expired"
+	crlExpired         = "CRL has expired"
+	ocspStatusUnknown  = "Unknown"
+	ocspStatusGood     = "Good"
+	crlStatusGood      = "Good"
+	maxBERDepth        = 64
+	maxIssuerBodyBytes = 1 << 20
+	maxOCSPBodyBytes   = 1 << 20
+	maxCRLBodyBytes    = 64 << 20
 )
 
-var lookupIPAddr = net.DefaultResolver.LookupIPAddr
+var (
+	lookupIPAddr       = net.DefaultResolver.LookupIPAddr
+	oidPKCS7SignedData = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 7, 2}
+)
+
+type pkcs7ContentInfo struct {
+	ContentType asn1.ObjectIdentifier
+	Content     asn1.RawValue `asn1:"explicit,optional,tag:0"`
+}
+
+type pkcs7SignedData struct {
+	Version          int
+	DigestAlgorithms asn1.RawValue
+	ContentInfo      asn1.RawValue
+	Certificates     asn1.RawValue `asn1:"optional,tag:0"`
+}
 
 // CertStatus represents the validity status of a certificate.
 type CertStatus struct {
@@ -40,10 +60,38 @@ type CertStatus struct {
 }
 
 // CheckOptions holds optional parameters for status checks.
+// Timeout specifies the per-request timeout applied to each individual outbound
+// HTTP attempt (including DNS resolution, round-trip, and body read).
+// To bound the overall duration of CheckCertStatus, pass a context with a deadline.
 type CheckOptions struct {
 	IncludeStatusData bool
 	HTTPClient        *http.Client
 	Timeout           time.Duration
+}
+
+func withRequestTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout > 0 {
+		return context.WithTimeout(ctx, timeout)
+	}
+
+	return ctx, func() {}
+}
+
+func readHTTPResponseBody(resp *http.Response, maxBytes int64) ([]byte, error) {
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+
+	if int64(len(body)) > maxBytes {
+		return nil, fmt.Errorf("response body exceeds maximum size of %d bytes", maxBytes)
+	}
+
+	return body, nil
 }
 
 func validateOutboundURL(ctx context.Context, urlStr string) (*url.URL, error) {
@@ -184,45 +232,44 @@ func httpPost(
 }
 
 // getIssuerCert retrieves the issuer certificate from the AIA extension.
+// When a certificate has no CA issuer URLs (such as a self-signed root CA),
+// it returns (nil, nil).
 func getIssuerCert(ctx context.Context, client *http.Client, cert *x509.Certificate) (*x509.Certificate, error) {
+	return getIssuerCertWithTimeout(ctx, client, cert, 0)
+}
+
+func getIssuerCertWithTimeout(
+	ctx context.Context,
+	client *http.Client,
+	cert *x509.Certificate,
+	timeout time.Duration,
+) (*x509.Certificate, error) {
 	if len(cert.IssuingCertificateURL) == 0 {
-		return nil, fmt.Errorf("no CA issuers found in AIA extension")
+		return nil, nil
 	}
 
-	// Try each CA issuer URL
+	// Try each CA issuer URL.
 	var lastErr error
 
 	for _, issuerURL := range cert.IssuingCertificateURL {
-		resp, err := httpGet(ctx, client, issuerURL)
+		reqCtx, cancel := withRequestTimeout(ctx, timeout)
+		body, err := fetchIssuerURL(reqCtx, client, issuerURL)
+
+		cancel()
+
 		if err != nil {
 			lastErr = err
 			continue
 		}
-		defer resp.Body.Close()
 
-		body, err := io.ReadAll(resp.Body)
+		candidates, err := parseIssuerCerts(body)
 		if err != nil {
 			lastErr = err
 			continue
 		}
 
-		// Try parsing as DER first
-		issuer, err := x509.ParseCertificate(body)
-		if err != nil {
-			// Try PEM format if DER fails
-			block, _ := pem.Decode(body)
-			if block != nil {
-				issuer, err = x509.ParseCertificate(block.Bytes)
-			}
-
-			if err != nil {
-				lastErr = err
-				continue
-			}
-		}
-
-		// Verify this is actually the issuer
-		if !bytes.Equal(cert.AuthorityKeyId, issuer.SubjectKeyId) {
+		issuer := findIssuerCert(cert, candidates)
+		if issuer == nil {
 			lastErr = fmt.Errorf("retrieved certificate is not the issuer")
 			continue
 		}
@@ -233,19 +280,380 @@ func getIssuerCert(ctx context.Context, client *http.Client, cert *x509.Certific
 	return nil, lastErr
 }
 
+// fetchIssuerURL downloads the raw body of an AIA CA issuer URL.
+func fetchIssuerURL(ctx context.Context, client *http.Client, issuerURL string) ([]byte, error) {
+	resp, err := httpGet(ctx, client, issuerURL)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	return readHTTPResponseBody(resp, maxIssuerBodyBytes)
+}
+
+// parseIssuerCerts parses issuer certificate candidates from DER, PEM, or PKCS#7 (.p7c) data.
+func parseIssuerCerts(body []byte) ([]*x509.Certificate, error) {
+	// Try parsing as DER first.
+	issuer, derErr := x509.ParseCertificate(body)
+	if derErr == nil {
+		return []*x509.Certificate{issuer}, nil
+	}
+
+	// Try PEM format if DER fails.
+	certs, pemErr := parsePEMIssuerCerts(body)
+	if pemErr == nil && len(certs) > 0 {
+		return certs, nil
+	}
+
+	// Try PKCS#7 (.p7c) SignedData envelope as a third fallback.
+	certs, p7Err := parsePKCS7Certs(body)
+	if p7Err == nil && len(certs) > 0 {
+		return certs, nil
+	}
+
+	return nil, fmt.Errorf("failed to parse issuer certificate (DER: %v; PEM: %v; PKCS#7: %v)", derErr, pemErr, p7Err)
+}
+
+// parsePEMIssuerCerts parses CERTIFICATE and PKCS7 blocks from PEM data.
+func parsePEMIssuerCerts(data []byte) ([]*x509.Certificate, error) {
+	var certs []*x509.Certificate
+
+	rest := data
+
+	for {
+		var block *pem.Block
+
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+
+		switch block.Type {
+		case "CERTIFICATE":
+			cert, err := x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				return nil, err
+			}
+
+			certs = append(certs, cert)
+		case "PKCS7":
+			p7Certs, err := parsePKCS7Certs(block.Bytes)
+			if err != nil {
+				return nil, err
+			}
+
+			certs = append(certs, p7Certs...)
+		}
+	}
+
+	if len(certs) == 0 {
+		return nil, fmt.Errorf("no certificates found in PEM data")
+	}
+
+	return certs, nil
+}
+
+// findIssuerCert returns the first candidate matching cert's issuer identity.
+// When AuthorityKeyId is present, it matches against SubjectKeyId; otherwise it
+// falls back to signature verification or RawIssuer/RawSubject equality so empty
+// key identifiers do not falsely match unrelated certificates.
+func findIssuerCert(cert *x509.Certificate, candidates []*x509.Certificate) *x509.Certificate {
+	if len(cert.AuthorityKeyId) > 0 {
+		for _, candidate := range candidates {
+			if bytes.Equal(cert.AuthorityKeyId, candidate.SubjectKeyId) {
+				return candidate
+			}
+		}
+
+		return nil
+	}
+
+	for _, candidate := range candidates {
+		if isFallbackIssuerMatch(cert, candidate) {
+			return candidate
+		}
+	}
+
+	return nil
+}
+
+func isFallbackIssuerMatch(cert, candidate *x509.Certificate) bool {
+	if len(cert.Raw) > 0 && cert.CheckSignatureFrom(candidate) == nil {
+		return true
+	}
+
+	return len(cert.RawIssuer) > 0 && bytes.Equal(cert.RawIssuer, candidate.RawSubject)
+}
+
+// parsePKCS7Certs extracts X.509 certificates from a DER- or BER-encoded PKCS#7 SignedData envelope.
+func parsePKCS7Certs(data []byte) ([]*x509.Certificate, error) {
+	var contentInfo pkcs7ContentInfo
+
+	err := unmarshalASN1WithBERFallback(data, &contentInfo)
+	if err != nil {
+		return nil, err
+	}
+
+	if !contentInfo.ContentType.Equal(oidPKCS7SignedData) {
+		return nil, fmt.Errorf("unsupported PKCS#7 content type: %v", contentInfo.ContentType)
+	}
+
+	var signedData pkcs7SignedData
+
+	err = unmarshalASN1WithBERFallback(contentInfo.Content.Bytes, &signedData)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse PKCS#7 SignedData: %v", err)
+	}
+
+	if len(signedData.Certificates.Bytes) == 0 {
+		return nil, fmt.Errorf("PKCS#7 SignedData contains no certificates")
+	}
+
+	certs, err := x509.ParseCertificates(signedData.Certificates.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse certificates in PKCS#7 SignedData: %v", err)
+	}
+
+	if len(certs) == 0 {
+		return nil, fmt.Errorf("PKCS#7 SignedData contains no certificates")
+	}
+
+	return certs, nil
+}
+
+// unmarshalASN1WithBERFallback unmarshals DER-encoded ASN.1 data, rejecting trailing bytes,
+// and falls back to BER-to-DER conversion if standard ASN.1 decoding fails.
+func unmarshalASN1WithBERFallback(data []byte, val any) error {
+	rest, err := asn1.Unmarshal(data, val)
+	if err == nil {
+		if len(rest) != 0 {
+			return fmt.Errorf("trailing bytes after ASN.1 element")
+		}
+
+		return nil
+	}
+
+	derData, berErr := berToDER(data)
+	if berErr != nil {
+		return fmt.Errorf("%v (BER fallback: %v)", err, berErr)
+	}
+
+	rest, err = asn1.Unmarshal(derData, val)
+	if err != nil {
+		return err
+	}
+
+	if len(rest) != 0 {
+		return fmt.Errorf("trailing bytes after ASN.1 element")
+	}
+
+	return nil
+}
+
+// berToDER converts a BER-encoded ASN.1 element (including indefinite-length encodings) to DER.
+func berToDER(data []byte) ([]byte, error) {
+	if len(data) == 0 {
+		return nil, fmt.Errorf("empty BER data")
+	}
+
+	out, nextPos, err := readBERTLV(data, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+
+	if nextPos != len(data) {
+		return nil, fmt.Errorf("trailing bytes after BER element")
+	}
+
+	return out, nil
+}
+
+// readBERTLV reads a single BER tag-length-value element and returns its DER encoding.
+func readBERTLV(data []byte, offset, depth int) ([]byte, int, error) {
+	if depth > maxBERDepth {
+		return nil, 0, fmt.Errorf("BER nesting depth exceeded")
+	}
+
+	tagBytes, isConstructed, pos, err := readBERTag(data, offset)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	length, indefinite, pos, err := readBERLength(data, pos)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	val, nextPos, err := readBERContent(data, pos, length, depth, isConstructed, indefinite)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	derLen := encodeDERLength(len(val))
+	out := make([]byte, 0, len(tagBytes)+len(derLen)+len(val))
+	out = append(out, tagBytes...)
+	out = append(out, derLen...)
+	out = append(out, val...)
+
+	return out, nextPos, nil
+}
+
+// readBERContent decodes either indefinite-length or definite-length BER content bytes.
+func readBERContent(
+	data []byte,
+	pos, length, depth int,
+	isConstructed, indefinite bool,
+) ([]byte, int, error) {
+	if indefinite {
+		if !isConstructed {
+			return nil, 0, fmt.Errorf("BER primitive element cannot have indefinite length")
+		}
+
+		return readBERChildren(data, pos, len(data), depth+1, true)
+	}
+
+	end := pos + length
+	if isConstructed {
+		return readBERChildren(data, pos, end, depth+1, false)
+	}
+
+	return data[pos:end], end, nil
+}
+
+// readBERTag reads a short- or multi-byte ASN.1 BER tag.
+func readBERTag(data []byte, offset int) ([]byte, bool, int, error) {
+	if offset >= len(data) {
+		return nil, false, 0, fmt.Errorf("truncated BER tag")
+	}
+
+	first := data[offset]
+	isConstructed := first&0x20 != 0
+	pos := offset + 1
+
+	if first&0x1f == 0x1f {
+		for {
+			if pos >= len(data) {
+				return nil, false, 0, fmt.Errorf("truncated BER multi-byte tag")
+			}
+
+			b := data[pos]
+			pos++
+
+			if b&0x80 == 0 {
+				break
+			}
+		}
+	}
+
+	return data[offset:pos], isConstructed, pos, nil
+}
+
+// readBERLength reads a short, long, or indefinite ASN.1 BER length.
+func readBERLength(data []byte, offset int) (int, bool, int, error) {
+	if offset >= len(data) {
+		return 0, false, 0, fmt.Errorf("truncated BER length")
+	}
+
+	first := data[offset]
+	pos := offset + 1
+
+	if first == 0x80 {
+		return 0, true, pos, nil
+	}
+
+	length := int(first)
+	if first >= 0x80 {
+		var err error
+
+		length, pos, err = readBERLongLength(data, pos, int(first&0x7f))
+		if err != nil {
+			return 0, false, 0, err
+		}
+	}
+
+	if length < 0 || length > len(data)-pos {
+		return 0, false, 0, fmt.Errorf("BER length exceeds available data")
+	}
+
+	return length, false, pos, nil
+}
+
+// readBERLongLength reads a definite long-form ASN.1 BER length.
+func readBERLongLength(data []byte, pos, numOctets int) (int, int, error) {
+	if numOctets > 4 || numOctets > len(data)-pos {
+		return 0, 0, fmt.Errorf("invalid BER length octet count: %d", numOctets)
+	}
+
+	length := 0
+	for i := 0; i < numOctets; i++ {
+		length = (length << 8) | int(data[pos+i])
+	}
+
+	return length, pos + numOctets, nil
+}
+
+// readBERChildren converts child elements of a constructed BER value into DER bytes.
+func readBERChildren(data []byte, offset, end, depth int, indefinite bool) ([]byte, int, error) {
+	var out []byte
+
+	pos := offset
+
+	for {
+		if indefinite {
+			if pos+1 >= len(data) {
+				return nil, 0, fmt.Errorf("unterminated BER indefinite-length element")
+			}
+
+			if data[pos] == 0x00 && data[pos+1] == 0x00 {
+				return out, pos + 2, nil
+			}
+		} else if pos >= end {
+			break
+		}
+
+		child, nextPos, err := readBERTLV(data, pos, depth)
+		if err != nil {
+			return nil, 0, err
+		}
+
+		out = append(out, child...)
+		pos = nextPos
+	}
+
+	if pos != end {
+		return nil, 0, fmt.Errorf("BER child exceeds container length")
+	}
+
+	return out, pos, nil
+}
+
+// encodeDERLength encodes a non-negative length using minimal DER octets.
+func encodeDERLength(length int) []byte {
+	if length < 0x80 {
+		return []byte{byte(length & 0x7f)}
+	}
+
+	var buf [8]byte
+
+	i := len(buf)
+	for n := length; n > 0; n >>= 8 {
+		i--
+		buf[i] = byte(n & 0xff)
+	}
+
+	lenBytes := len(buf) - i
+	out := make([]byte, 1+lenBytes)
+	out[0] = 0x80 | byte(lenBytes)
+	copy(out[1:], buf[i:])
+
+	return out
+}
+
 // CheckCertStatus checks Validity and both OCSP and CRL status of a certificate.
 func CheckCertStatus(ctx context.Context, cert *x509.Certificate, opts CheckOptions) *CertStatus {
 	status := &CertStatus{
 		IsValid:     true,
 		LastChecked: time.Now(),
-	}
-
-	// If a per-check timeout is provided in options, derive a child context
-	if opts.Timeout > 0 {
-		var cancel context.CancelFunc
-
-		ctx, cancel = context.WithTimeout(ctx, opts.Timeout)
-		defer cancel()
 	}
 
 	// Check basic validity period
@@ -264,8 +672,8 @@ func CheckCertStatus(ctx context.Context, cert *x509.Certificate, opts CheckOpti
 		return status
 	}
 
-	// Get issuer certificate
-	issuerCert, err := getIssuerCert(ctx, opts.HTTPClient, cert)
+	// Get issuer certificate.
+	issuerCert, err := getIssuerCertWithTimeout(ctx, opts.HTTPClient, cert, opts.Timeout)
 	if err != nil {
 		status.IsValid = false
 		status.Errors = append(status.Errors, fmt.Sprintf("%s: %v", certUnreachable, err))
@@ -274,13 +682,18 @@ func CheckCertStatus(ctx context.Context, cert *x509.Certificate, opts CheckOpti
 		return status
 	}
 
-	// Check OCSP status
-	err = checkOCSP(ctx, cert, issuerCert, status, opts)
-	if err != nil {
-		status.Errors = append(status.Errors, fmt.Sprintf("%s : %v", certUnreachableOCSP, err))
+	// No AIA URLs (e.g., self-signed root CA): cannot check OCSP without an issuer,
+	// but still check CRL distribution points if present.
+	if issuerCert == nil {
+		status.OCSPStatus = certNoAIA
+	} else {
+		err = checkOCSP(ctx, cert, issuerCert, status, opts)
+		if err != nil {
+			status.Errors = append(status.Errors, fmt.Sprintf("%s : %v", certUnreachableOCSP, err))
+		}
 	}
 
-	// Check CRL status
+	// Check CRL status.
 	err = checkCRL(ctx, cert, status, opts)
 	if err != nil {
 		status.Errors = append(status.Errors, fmt.Sprintf("%s : %v", certUnreachableCRL, err))
@@ -320,7 +733,7 @@ func fetchOCSPResponse(
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readHTTPResponseBody(resp, maxOCSPBodyBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -351,12 +764,15 @@ func checkOCSP(ctx context.Context, cert *x509.Certificate, issuerCert *x509.Cer
 		return fmt.Errorf("failed to create OCSP request: %v", err)
 	}
 
-	// Try each OCSP server
-	// Try each OCSP server
+	// Try each OCSP server.
 	var lastErr error
 
 	for _, server := range cert.OCSPServer {
-		response, err := fetchOCSPResponse(ctx, server, ocspRequest, issuerCert, opts.HTTPClient)
+		reqCtx, cancel := withRequestTimeout(ctx, opts.Timeout)
+		response, err := fetchOCSPResponse(reqCtx, server, ocspRequest, issuerCert, opts.HTTPClient)
+
+		cancel()
+
 		if err != nil {
 			lastErr = err
 			continue
@@ -378,7 +794,7 @@ func fetchCRL(ctx context.Context, client *http.Client, crlDP string) (*x509.Rev
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readHTTPResponseBody(resp, maxCRLBodyBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -440,7 +856,11 @@ func checkCRL(ctx context.Context, cert *x509.Certificate, status *CertStatus, o
 			return nil
 		}
 
-		crl, err := fetchCRL(ctx, opts.HTTPClient, crlDP)
+		reqCtx, cancel := withRequestTimeout(ctx, opts.Timeout)
+		crl, err := fetchCRL(reqCtx, opts.HTTPClient, crlDP)
+
+		cancel()
+
 		if err != nil {
 			lastErr = err
 			continue

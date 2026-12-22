@@ -81,8 +81,8 @@ func NewScanner(host, port string) *Scanner {
 		Timeout: 10 * time.Second,
 	}
 
-	// Default HTTP client using the configured timeout.
-	s.HTTPClient = &http.Client{Timeout: s.Timeout}
+	// Per-request timeouts are applied via CheckOptions.Timeout so updating s.Timeout takes effect.
+	s.HTTPClient = &http.Client{}
 
 	return s
 }
@@ -96,8 +96,8 @@ func NewTestScanner(host, port string) *Scanner {
 		Timeout:      10 * time.Second,
 	}
 
-	// Use default HTTP client for tests as well.
-	s.HTTPClient = &http.Client{Timeout: s.Timeout}
+	// Per-request timeouts are applied via CheckOptions.Timeout so updating s.Timeout takes effect.
+	s.HTTPClient = &http.Client{}
 
 	return s
 }
@@ -106,14 +106,20 @@ func NewTestScanner(host, port string) *Scanner {
 func (s *Scanner) CheckHost(ctx context.Context) error {
 	log.Printf("Starting scanner on port %s", s.Port)
 
-	// Use caller-provided context and apply an operation timeout
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	// Scope the connection timeout to dial, STARTTLS, and TLS handshake so downstream
+	// certificate status checks are not starved by a shared deadline.
+	handshakeTimeout := s.Timeout
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = 30 * time.Second
+	}
+
+	handshakeCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancel()
 
 	// Connect to servers
 	dialer := &net.Dialer{}
 
-	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(s.Host, s.Port))
+	conn, err := dialer.DialContext(handshakeCtx, "tcp", net.JoinHostPort(s.Host, s.Port))
 	if err != nil {
 		return fmt.Errorf("failed to connect: %v", err)
 	}
@@ -121,7 +127,7 @@ func (s *Scanner) CheckHost(ctx context.Context) error {
 
 	// Perform STARTTLS handshake if not skipped
 	if !s.skipStartTLS {
-		err := starttls.StartTLS(ctx, conn, s.Port)
+		err := starttls.StartTLS(handshakeCtx, conn, s.Port)
 		if err != nil {
 			return fmt.Errorf("STARTTLS failed: %v", err)
 		}
@@ -138,11 +144,13 @@ func (s *Scanner) CheckHost(ctx context.Context) error {
 	// Upgrade connection to TLS
 	tlsConn := tls.Client(conn, tlsConfig)
 
-	err = tlsConn.HandshakeContext(ctx)
+	err = tlsConn.HandshakeContext(handshakeCtx)
 	if err != nil {
 		return fmt.Errorf("TLS handshake failed: %v", err)
 	}
 	defer tlsConn.Close()
+
+	cancel()
 
 	state := tlsConn.ConnectionState()
 	s.Version = ftls.ProtocolToName[int(state.Version)]

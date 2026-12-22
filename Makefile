@@ -45,6 +45,8 @@ go-mod-tidy:
 	fi
 	@echo "go.mod and go.sum are tidy"
 
+security:
+	gosec ./...
 
 # Show help
 help:
@@ -61,4 +63,5 @@ help:
 	@echo "  go-mod-tidy        - Check if go.mod is tidy"
 	@echo ""
 	@echo "Other:"
+	@echo "  security           - Run security checks with gosec"
 	@echo "  help               - Show this help"
