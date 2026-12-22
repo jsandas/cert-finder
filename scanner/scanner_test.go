@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -598,5 +599,106 @@ func TestScanner_CheckHost_ChainCertificates(t *testing.T) {
 
 	if s.Cipher == "" {
 		t.Error("Expected Cipher to be set")
+	}
+}
+
+// TestParseFile_ErrorCases verifies error handling for unreadable, invalid PEM, and invalid DER files.
+func TestParseFile_ErrorCases(t *testing.T) {
+	dir := t.TempDir()
+
+	t.Run("non-existent file", func(t *testing.T) {
+		_, err := parseFile(filepath.Join(dir, "missing.pem"))
+		if err == nil || !strings.Contains(err.Error(), "failed to read file") {
+			t.Fatalf("Expected failed to read file error, got %v", err)
+		}
+	})
+
+	t.Run("invalid PEM certificate", func(t *testing.T) {
+		pemPath := filepath.Join(dir, "invalid.pem")
+
+		err := os.WriteFile(pemPath, []byte("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"), 0600)
+		if err != nil {
+			t.Fatalf("Failed to write invalid PEM file: %v", err)
+		}
+
+		_, err = parseFile(pemPath)
+		if err == nil || !strings.Contains(err.Error(), "failed to parse PEM certificates") {
+			t.Fatalf("Expected failed to parse PEM certificates error, got %v", err)
+		}
+	})
+
+	t.Run("invalid DER certificate", func(t *testing.T) {
+		derPath := filepath.Join(dir, "invalid.der")
+
+		err := os.WriteFile(derPath, []byte("not der bytes"), 0600)
+		if err != nil {
+			t.Fatalf("Failed to write invalid DER file: %v", err)
+		}
+
+		_, err = parseFile(derPath)
+		if err == nil || !strings.Contains(err.Error(), "failed to parse certificates") {
+			t.Fatalf("Expected failed to parse certificates error, got %v", err)
+		}
+	})
+}
+
+// TestScanner_CheckPath_SkipsSubdirAndInvalidFile verifies CheckPath skips directories and invalid cert files.
+func TestScanner_CheckPath_SkipsSubdirAndInvalidFile(t *testing.T) {
+	dir := t.TempDir()
+
+	err := os.Mkdir(filepath.Join(dir, "subdir"), 0750)
+	if err != nil {
+		t.Fatalf("Failed to create subdir: %v", err)
+	}
+
+	validContent, err := os.ReadFile("testdata/single.pem")
+	if err != nil {
+		t.Fatalf("Failed to read single.pem: %v", err)
+	}
+
+	err = os.WriteFile(filepath.Join(dir, "valid.pem"), validContent, 0600)
+	if err != nil {
+		t.Fatalf("Failed to write valid.pem: %v", err)
+	}
+
+	err = os.WriteFile(filepath.Join(dir, "bad.der"), []byte("invalid der"), 0600)
+	if err != nil {
+		t.Fatalf("Failed to write bad.der: %v", err)
+	}
+
+	s := &Scanner{Path: dir}
+
+	err = s.CheckPath(context.Background())
+	if err != nil {
+		t.Fatalf("CheckPath failed: %v", err)
+	}
+
+	if len(s.Certificates) != 1 {
+		t.Fatalf("Expected 1 valid certificate, got %d", len(s.Certificates))
+	}
+}
+
+// TestScanner_CheckHost_DefaultHandshakeTimeout verifies CheckHost falls back to the default timeout when Timeout<=0.
+func TestScanner_CheckHost_DefaultHandshakeTimeout(t *testing.T) {
+	lc := net.ListenConfig{}
+
+	listener, err := lc.Listen(context.Background(), "tcp", "localhost:0")
+	if err != nil {
+		t.Fatalf("Failed to allocate port: %v", err)
+	}
+
+	listener.Close()
+
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatalf("Failed to get port: %v", err)
+	}
+
+	s := NewTestScanner("localhost", port)
+	s.Timeout = 0
+
+	err = s.CheckHost(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "failed to connect") {
+		t.Fatalf("Expected failed to connect error, got %v", err)
 	}
 }

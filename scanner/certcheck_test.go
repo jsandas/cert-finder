@@ -2064,6 +2064,9 @@ func TestParsePKCS7Certs_ErrorCases(t *testing.T) {
 	emptyCerts := buildTestPKCS7DER(t)
 	_, issuerDER := createTestCA(t, "Trailing Bytes CA", []byte{1, 2, 3})
 	validWithTrailing := append(buildTestPKCS7DER(t, issuerDER), 0x00)
+	invalidSignedData := buildTestPKCS7ContentInfo(t, []byte{0x05, 0x00})
+	invalidCertsInSignedData := buildTestPKCS7DER(t, []byte{0x04, 0x03, 0x01, 0x02, 0x03})
+	invalidBERContentInfo := []byte{0x30, 0x80, 0x04, 0x01, 0x41, 0x00, 0x00}
 
 	tests := []struct {
 		name string
@@ -2076,6 +2079,9 @@ func TestParsePKCS7Certs_ErrorCases(t *testing.T) {
 		{name: "primitive indefinite length", data: []byte{0x04, 0x80, 0x00, 0x00}},
 		{name: "trailing bytes", data: []byte{0x30, 0x00, 0x00}},
 		{name: "valid DER PKCS7 with trailing bytes", data: validWithTrailing},
+		{name: "invalid SignedData structure", data: invalidSignedData},
+		{name: "invalid certificates inside SignedData", data: invalidCertsInSignedData},
+		{name: "indefinite BER failing ContentInfo unmarshal", data: invalidBERContentInfo},
 	}
 
 	for _, tt := range tests {
@@ -2605,6 +2611,315 @@ func TestReadHTTPResponseBody_Errors(t *testing.T) {
 		_, err := fetchIssuerURL(context.Background(), client, publicURLs["missing-issuer.example.test"])
 		if err == nil || !strings.Contains(err.Error(), "unexpected HTTP status 404") {
 			t.Fatalf("Expected unexpected HTTP status 404 error, got %v", err)
+		}
+	})
+
+	t.Run("body read error", func(t *testing.T) {
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       errReadCloser{err: fmt.Errorf("read failed")},
+		}
+
+		_, err := readHTTPResponseBody(resp, 1024)
+		if err == nil || !strings.Contains(err.Error(), "read failed") {
+			t.Fatalf("Expected read failed error, got %v", err)
+		}
+	})
+}
+
+type errReadCloser struct {
+	err error
+}
+
+func (e errReadCloser) Read(_ []byte) (int, error) {
+	return 0, e.err
+}
+
+func (e errReadCloser) Close() error {
+	return nil
+}
+
+func buildTestPKCS7ContentInfo(t *testing.T, contentBytes []byte) []byte {
+	t.Helper()
+
+	envelope := struct {
+		ContentType asn1.ObjectIdentifier
+		Content     asn1.RawValue
+	}{
+		ContentType: oidPKCS7SignedData,
+		Content: asn1.RawValue{
+			Class:      asn1.ClassContextSpecific,
+			Tag:        0,
+			IsCompound: true,
+			Bytes:      contentBytes,
+		},
+	}
+
+	out, err := asn1.Marshal(envelope)
+	if err != nil {
+		t.Fatalf("Failed to marshal ContentInfo: %v", err)
+	}
+
+	return out
+}
+
+// TestValidateOutboundURL_PublicIPLiteral verifies that a public IP literal URL is accepted.
+func TestValidateOutboundURL_PublicIPLiteral(t *testing.T) {
+	parsed, err := validateOutboundURL(context.Background(), "http://93.184.216.34/cert.der")
+	if err != nil {
+		t.Fatalf("Expected public IP URL to be accepted, got %v", err)
+	}
+
+	if parsed.Hostname() != "93.184.216.34" {
+		t.Fatalf("Expected host 93.184.216.34, got %q", parsed.Hostname())
+	}
+}
+
+// TestSafeHTTPClient_ValidRedirect verifies redirect handling with and without a base CheckRedirect.
+func TestSafeHTTPClient_ValidRedirect(t *testing.T) {
+	targetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("final"))
+	}))
+	defer targetServer.Close()
+
+	var redirectURL string
+
+	redirectServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, redirectURL, http.StatusFound)
+	}))
+	defer redirectServer.Close()
+
+	baseClient, publicURLs := newMappedTestClient(map[string]*httptest.Server{
+		"redirect.example.test": redirectServer,
+		"target.example.test":   targetServer,
+	})
+	redirectURL = publicURLs["target.example.test"]
+
+	t.Run("nil base CheckRedirect", func(t *testing.T) {
+		resp, err := httpGet(context.Background(), baseClient, publicURLs["redirect.example.test"])
+		if err != nil {
+			t.Fatalf("Expected valid redirect to succeed, got %v", err)
+		}
+		defer resp.Body.Close()
+
+		body, err := readHTTPResponseBody(resp, 1024)
+		if err != nil || string(body) != "final" {
+			t.Fatalf("Expected final body, got %q (err: %v)", string(body), err)
+		}
+	})
+
+	t.Run("custom base CheckRedirect invoked", func(t *testing.T) {
+		called := false
+		clientWithRedirect := *baseClient
+		clientWithRedirect.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			called = true
+			return nil
+		}
+
+		resp, err := httpGet(context.Background(), &clientWithRedirect, publicURLs["redirect.example.test"])
+		if err != nil {
+			t.Fatalf("Expected valid redirect with custom CheckRedirect to succeed, got %v", err)
+		}
+		defer resp.Body.Close()
+
+		if !called {
+			t.Fatal("Expected custom CheckRedirect to be called")
+		}
+	})
+}
+
+// TestGetIssuerCert_ParseErrors verifies DER, PEM CERTIFICATE, and PEM PKCS7 parse error branches.
+func TestGetIssuerCert_ParseErrors(t *testing.T) {
+	garbageServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("not a certificate"))
+	}))
+	defer garbageServer.Close()
+
+	badPEMCertServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"))
+	}))
+	defer badPEMCertServer.Close()
+
+	badPEMP7Server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("-----BEGIN PKCS7-----\nAAAA\n-----END PKCS7-----"))
+	}))
+	defer badPEMP7Server.Close()
+
+	client, publicURLs := newMappedTestClient(map[string]*httptest.Server{
+		"garbage-issuer.example.test": garbageServer,
+		"bad-pem-cert.example.test":   badPEMCertServer,
+		"bad-pem-pkcs7.example.test":  badPEMP7Server,
+	})
+
+	tests := []struct {
+		name    string
+		host    string
+		wantErr string
+	}{
+		{name: "garbage payload", host: "garbage-issuer.example.test", wantErr: "PEM:"},
+		{name: "invalid PEM CERTIFICATE", host: "bad-pem-cert.example.test", wantErr: "failed to parse"},
+		{name: "invalid PEM PKCS7", host: "bad-pem-pkcs7.example.test", wantErr: "failed to parse"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cert := &x509.Certificate{
+				IssuingCertificateURL: []string{publicURLs[tt.host]},
+			}
+
+			_, err := getIssuerCert(context.Background(), client, cert)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("Expected error containing %q, got %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
+// TestBERToDER_EdgeAndErrorCases verifies multi-byte tags and error paths in the BER-to-DER decoder.
+func TestBERToDER_EdgeAndErrorCases(t *testing.T) {
+	t.Run("valid multi-byte tag", func(t *testing.T) {
+		input := []byte{0x1f, 0x81, 0x01, 0x00}
+
+		got, err := berToDER(input)
+		if err != nil {
+			t.Fatalf("Expected multi-byte tag BER to decode, got %v", err)
+		}
+
+		if !bytes.Equal(got, input) {
+			t.Fatalf("Expected %x, got %x", input, got)
+		}
+	})
+
+	t.Run("truncated BER tag in readBERTLV", func(t *testing.T) {
+		_, _, err := readBERTLV([]byte{}, 0, 0)
+		if err == nil || !strings.Contains(err.Error(), "truncated BER tag") {
+			t.Fatalf("Expected truncated BER tag error, got %v", err)
+		}
+	})
+
+	var deepNested []byte
+
+	for i := 0; i < 66; i++ {
+		deepNested = append(deepNested, 0x30, 0x80)
+	}
+
+	for i := 0; i < 66; i++ {
+		deepNested = append(deepNested, 0x00, 0x00)
+	}
+
+	errorCases := []struct {
+		name    string
+		data    []byte
+		wantErr string
+	}{
+		{name: "nesting depth exceeded", data: deepNested, wantErr: "BER nesting depth exceeded"},
+		{name: "truncated multi-byte tag", data: []byte{0x1f, 0x81}, wantErr: "truncated BER multi-byte tag"},
+		{name: "truncated length", data: []byte{0x30}, wantErr: "truncated BER length"},
+		{
+			name:    "long length octet count > 4",
+			data:    []byte{0x30, 0x85, 0x00, 0x00, 0x00, 0x00, 0x01},
+			wantErr: "invalid BER length octet count",
+		},
+		{
+			name:    "long length exceeds remaining bytes",
+			data:    []byte{0x30, 0x82, 0x01},
+			wantErr: "invalid BER length octet count",
+		},
+		{
+			name:    "unterminated indefinite element",
+			data:    []byte{0x30, 0x80},
+			wantErr: "unterminated BER indefinite-length element",
+		},
+		{
+			name:    "child exceeds container length",
+			data:    []byte{0x30, 0x03, 0x04, 0x02, 0x01, 0x02},
+			wantErr: "BER child exceeds container length",
+		},
+	}
+
+	for _, tt := range errorCases {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := berToDER(tt.data)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("Expected error containing %q, got %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
+// TestOCSP_HTTPErrorAndAllServersFail verifies HTTP error handling in fetchOCSPResponse and checkOCSP.
+func TestOCSP_HTTPErrorAndAllServersFail(t *testing.T) {
+	issuerCert, _, _ := createTestIssuerAndLeaf(t, []byte{1, 2, 3})
+
+	ocspRequest, err := ocsp.CreateRequest(issuerCert, issuerCert, nil)
+	if err != nil {
+		t.Fatalf("Failed to create OCSP request: %v", err)
+	}
+
+	errServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "ocsp failure", http.StatusInternalServerError)
+	}))
+	defer errServer.Close()
+
+	client, publicURLs := newMappedTestClient(map[string]*httptest.Server{
+		"err-ocsp.example.test": errServer,
+	})
+
+	t.Run("fetchOCSPResponse HTTP 500", func(t *testing.T) {
+		_, err := fetchOCSPResponse(
+			context.Background(),
+			publicURLs["err-ocsp.example.test"],
+			ocspRequest,
+			issuerCert,
+			client,
+		)
+		if err == nil || !strings.Contains(err.Error(), "unexpected HTTP status 500") {
+			t.Fatalf("Expected HTTP 500 error, got %v", err)
+		}
+	})
+
+	t.Run("checkOCSP exhausts servers and returns lastErr", func(t *testing.T) {
+		leaf := &x509.Certificate{
+			SerialNumber: big.NewInt(99),
+			OCSPServer:   []string{publicURLs["err-ocsp.example.test"]},
+		}
+		status := &CertStatus{IsValid: true}
+
+		err := checkOCSP(context.Background(), leaf, issuerCert, status, CheckOptions{HTTPClient: client})
+		if err == nil || !strings.Contains(err.Error(), "unexpected HTTP status 500") {
+			t.Fatalf("Expected HTTP 500 error, got %v", err)
+		}
+	})
+}
+
+// TestFetchCRL_HTTPErrorAndInvalidPEM verifies HTTP 500 and invalid PEM CRL parsing errors.
+func TestFetchCRL_HTTPErrorAndInvalidPEM(t *testing.T) {
+	errServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "crl failure", http.StatusInternalServerError)
+	}))
+	defer errServer.Close()
+
+	badPEMServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----"))
+	}))
+	defer badPEMServer.Close()
+
+	client, publicURLs := newMappedTestClient(map[string]*httptest.Server{
+		"err-crl.example.test":     errServer,
+		"bad-pem-crl.example.test": badPEMServer,
+	})
+
+	t.Run("HTTP 500", func(t *testing.T) {
+		_, err := fetchCRL(context.Background(), client, publicURLs["err-crl.example.test"])
+		if err == nil || !strings.Contains(err.Error(), "unexpected HTTP status 500") {
+			t.Fatalf("Expected HTTP 500 error, got %v", err)
+		}
+	})
+
+	t.Run("invalid PEM CRL", func(t *testing.T) {
+		_, err := fetchCRL(context.Background(), client, publicURLs["bad-pem-crl.example.test"])
+		if err == nil {
+			t.Fatal("Expected error for invalid PEM CRL, got nil")
 		}
 	})
 }
