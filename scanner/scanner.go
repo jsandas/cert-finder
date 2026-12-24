@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"log"
 	"math/big"
@@ -19,6 +20,13 @@ import (
 	"github.com/jsandas/tls-simulator/ftls"
 )
 
+var classicalCurvePreferences = []tls.CurveID{
+	tls.X25519,
+	tls.CurveP256,
+	tls.CurveP384,
+	tls.CurveP521,
+}
+
 type Scanner struct {
 	Path              string
 	Host              string
@@ -27,6 +35,10 @@ type Scanner struct {
 	HTTPClient        *http.Client
 	Timeout           time.Duration
 	RootCAs           *x509.CertPool
+	// CurvePreferences overrides the TLS key exchange curves used during CheckHost.
+	// When nil or empty, CheckHost uses Go's default curves (including hybrid ML-KEM)
+	// and falls back once to classical curves if the TLS handshake fails.
+	CurvePreferences  []tls.CurveID
 	Version           string
 	Cipher            string
 	Certificates      []CertificateInfo // All certificates found in file/folder
@@ -118,46 +130,15 @@ func (s *Scanner) CheckHost(ctx context.Context) error {
 		handshakeTimeout = 30 * time.Second
 	}
 
-	handshakeCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
-	defer cancel()
-
-	// Connect to servers
-	dialer := &net.Dialer{}
-
-	conn, err := dialer.DialContext(handshakeCtx, "tcp", net.JoinHostPort(s.Host, s.Port))
+	state, err := s.fetchTLSStateWithFallback(ctx, handshakeTimeout)
 	if err != nil {
-		return fmt.Errorf("failed to connect: %v", err)
-	}
-	defer conn.Close()
-
-	// Perform STARTTLS handshake if not skipped
-	if !s.skipStartTLS {
-		err := starttls.StartTLS(handshakeCtx, conn, s.Port)
-		if err != nil {
-			return fmt.Errorf("STARTTLS failed: %v", err)
-		}
+		return err
 	}
 
-	// Configure TLS
-	tlsConfig := &tls.Config{
-		ServerName:         s.Host,
-		InsecureSkipVerify: true, // #nosec G402 We are only interested in fetching certificates
-		NextProtos:         []string{"http/1.1", "h2"},
-		CipherSuites:       ftls.DefaultCipherSuites, // use all cipher suites supported by Go
+	if len(state.PeerCertificates) == 0 {
+		return errors.New("TLS handshake succeeded without peer certificates")
 	}
 
-	// Upgrade connection to TLS
-	tlsConn := tls.Client(conn, tlsConfig)
-
-	err = tlsConn.HandshakeContext(handshakeCtx)
-	if err != nil {
-		return fmt.Errorf("TLS handshake failed: %v", err)
-	}
-	defer tlsConn.Close()
-
-	cancel()
-
-	state := tlsConn.ConnectionState()
 	s.Version = ftls.ProtocolToName[int(state.Version)]
 	s.Cipher = ftls.CipherToName[state.CipherSuite]
 
@@ -173,12 +154,12 @@ func (s *Scanner) CheckHost(ctx context.Context) error {
 		Intermediates:     buildIntermediatePool(state.PeerCertificates, state.PeerCertificates[0]),
 	})
 	if err != nil {
-		return fmt.Errorf("failed to process certificate: %v", err)
+		return fmt.Errorf("failed to process certificate: %w", err)
 	}
 
 	hash, err := certificateSha256(state.PeerCertificates[0])
 	if err != nil {
-		return fmt.Errorf("failed to compute fingerprint: %v", err)
+		return fmt.Errorf("failed to compute fingerprint: %w", err)
 	}
 
 	s.EntityCertificate.Fingerprint = hash
@@ -196,7 +177,7 @@ func (s *Scanner) CheckHost(ctx context.Context) error {
 			Intermediates:     buildIntermediatePool(state.PeerCertificates, cert),
 		})
 		if err != nil {
-			return fmt.Errorf("failed to process chain certificate: %v", err)
+			return fmt.Errorf("failed to process chain certificate: %w", err)
 		}
 
 		s.ChainCertificates = append(s.ChainCertificates, chainCert)
@@ -237,6 +218,79 @@ func (s *Scanner) CheckPath(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// fetchTLSStateWithFallback runs a TLS handshake with s.CurvePreferences and,
+// when appropriate, retries once on a fresh connection using classical curves.
+func (s *Scanner) fetchTLSStateWithFallback(
+	ctx context.Context,
+	timeout time.Duration,
+) (tls.ConnectionState, error) {
+	state, handshakeErr, err := s.fetchTLSState(ctx, timeout, s.CurvePreferences)
+	if err == nil {
+		return state, nil
+	}
+
+	if !handshakeErr || len(s.CurvePreferences) > 0 || ctx.Err() != nil {
+		return tls.ConnectionState{}, err
+	}
+
+	var recErr tls.RecordHeaderError
+	if errors.As(err, &recErr) {
+		return tls.ConnectionState{}, err
+	}
+
+	state, _, err = s.fetchTLSState(ctx, timeout, classicalCurvePreferences)
+	if err != nil {
+		return tls.ConnectionState{}, err
+	}
+
+	return state, nil
+}
+
+// fetchTLSState dials the target host, optionally performs STARTTLS, runs a TLS
+// handshake using curvePrefs, and closes the connection before returning.
+// The boolean return value reports whether the error occurred during the TLS handshake.
+func (s *Scanner) fetchTLSState(
+	ctx context.Context,
+	timeout time.Duration,
+	curvePrefs []tls.CurveID,
+) (tls.ConnectionState, bool, error) {
+	attemptCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	dialer := &net.Dialer{}
+
+	conn, err := dialer.DialContext(attemptCtx, "tcp", net.JoinHostPort(s.Host, s.Port))
+	if err != nil {
+		return tls.ConnectionState{}, false, fmt.Errorf("failed to connect: %w", err)
+	}
+	defer conn.Close()
+
+	if !s.skipStartTLS {
+		err = starttls.StartTLS(attemptCtx, conn, s.Port)
+		if err != nil {
+			return tls.ConnectionState{}, false, fmt.Errorf("STARTTLS failed: %w", err)
+		}
+	}
+
+	tlsConfig := &tls.Config{
+		ServerName:         s.Host,
+		InsecureSkipVerify: true, // #nosec G402 We are only interested in fetching certificates
+		NextProtos:         []string{"http/1.1", "h2"},
+		CipherSuites:       ftls.DefaultCipherSuites, // use all cipher suites supported by Go
+		CurvePreferences:   curvePrefs,
+	}
+
+	tlsConn := tls.Client(conn, tlsConfig)
+
+	err = tlsConn.HandshakeContext(attemptCtx)
+	if err != nil {
+		return tls.ConnectionState{}, true, fmt.Errorf("TLS handshake failed: %w", err)
+	}
+	defer tlsConn.Close()
+
+	return tlsConn.ConnectionState(), false, nil
 }
 
 // processCertFile processes parsed certificates from a single file and appends
