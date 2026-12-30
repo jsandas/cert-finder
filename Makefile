@@ -8,7 +8,7 @@ test-unit:
 	@go test -v ./...
 
 # Run all code quality checks
-quality: fmt-check go-mod-tidy lint
+quality: fmt-check go-mod-tidy lint security
 	@echo "All code quality checks passed!"
 
 # Run linting with golangci-lint
