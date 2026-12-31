@@ -1,4 +1,6 @@
-.PHONY: test test-unit
+.PHONY: test test-unit test-integration docker-up docker-down quality lint lint-install fmt-check fmt go-mod-tidy security help
+
+COMPOSE_FILE = integration_tests/docker-compose.yml
 
 # Run all tests and quality checks
 test: quality test-unit
@@ -6,6 +8,18 @@ test: quality test-unit
 # Run unit tests only
 test-unit:
 	@go test -v ./...
+
+# Run integration tests (requires Docker Compose; run 'make docker-down' if interrupted)
+test-integration:
+	go test -v -timeout 5m -tags integration ./integration_tests/...
+
+# Start integration test Docker services
+docker-up:
+	docker compose -f $(COMPOSE_FILE) up -d
+
+# Stop integration test Docker services
+docker-down:
+	docker compose -f $(COMPOSE_FILE) down
 
 # Run all code quality checks
 quality: fmt-check go-mod-tidy lint security
@@ -51,8 +65,11 @@ security:
 # Show help
 help:
 	@echo "Available targets:"
-	@echo "  test               - Run all tests (integration tests)"
-	@echo "  test-unit          - Show unit test status"
+	@echo "  test               - Run quality checks and unit tests"
+	@echo "  test-unit          - Run unit tests"
+	@echo "  test-integration   - Run Docker Compose integration tests"
+	@echo "  docker-up          - Start integration test Docker services"
+	@echo "  docker-down        - Stop integration test Docker services"
 	@echo ""
 	@echo "Code Quality:"
 	@echo "  quality            - Run all code quality checks"
