@@ -9,6 +9,7 @@ jobs:
   test:
     name: Finder Integration Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     
@@ -23,6 +24,7 @@ jobs:
       - name: Verify integration test compilation
         run: |
           go build ./...
+          go vet -tags integration ./integration_tests/...
           go test -tags integration -c ./integration_tests -o /dev/null
 
       - name: Run integration tests

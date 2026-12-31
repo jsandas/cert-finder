@@ -26,6 +26,9 @@ func TestPostfix_STARTTLS(t *testing.T) {
 }
 
 func TestMariaDB_STARTTLS(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
 	var (
 		s       *scanner.Scanner
 		lastErr error
@@ -35,10 +38,13 @@ func TestMariaDB_STARTTLS(t *testing.T) {
 
 	backoff := 1 * time.Second
 
-	// Retry to allow MariaDB engine initialization to complete after its port binds.
+	// Retry under an overall deadline in case MariaDB finishes initialization
+	// or restarts right after the readiness greeting probe.
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		s = scanner.NewScanner("127.0.0.1", mariadbPort)
-		if err := s.CheckHost(context.Background()); err == nil {
+		s.Timeout = 5 * time.Second
+
+		if err := s.CheckHost(ctx); err == nil {
 			lastErr = nil
 			break
 		} else {
@@ -46,7 +52,15 @@ func TestMariaDB_STARTTLS(t *testing.T) {
 		}
 
 		if attempt < maxAttempts {
-			time.Sleep(backoff)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				t.Fatalf("CheckHost(127.0.0.1:%s) timed out after %d attempts: %v (last error: %v)",
+					mariadbPort, attempt, ctx.Err(), lastErr)
+			}
+
 			backoff *= 2
 		}
 	}

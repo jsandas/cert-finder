@@ -9,9 +9,9 @@ test: quality test-unit
 test-unit:
 	@go test -v ./...
 
-# Run integration tests (requires Docker Compose)
+# Run integration tests (requires Docker Compose; run 'make docker-down' if interrupted)
 test-integration:
-	go test -v -tags integration ./integration_tests/...
+	go test -v -timeout 5m -tags integration ./integration_tests/...
 
 # Start integration test Docker services
 docker-up:

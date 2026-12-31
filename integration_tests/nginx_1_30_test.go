@@ -67,6 +67,8 @@ func TestNginx130_ExplicitCurvePreferences(t *testing.T) {
 }
 
 func TestNginx130_HybridPQC(t *testing.T) {
+	// Port 2443 is configured with hybrid PQC groups only (X25519MLKEM768:SecP384r1MLKEM1024),
+	// so a successful TLS 1.3 handshake confirms hybrid post-quantum key exchange.
 	s := scanner.NewTestScanner("127.0.0.1", nginx130PQCPort)
 	if err := s.CheckHost(context.Background()); err != nil {
 		t.Fatalf("CheckHost failed against hybrid PQC endpoint: %v", err)
@@ -221,6 +223,10 @@ func TestNginx130_DHEOnly_PrivateAIABlocked(t *testing.T) {
 
 	if s.EntityCertificate.Status == nil {
 		t.Fatal("EntityCertificate.Status is nil")
+	}
+
+	if s.EntityCertificate.Status.IsValid {
+		t.Error("Expected Status.IsValid = false when private AIA/OCSP/CRL endpoints are blocked")
 	}
 
 	foundBlocked := false

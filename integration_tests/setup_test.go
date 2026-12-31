@@ -6,6 +6,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -26,24 +30,50 @@ const (
 	mariadbPort          = "3306"
 )
 
-var allAddrs = []string{
-	"127.0.0.1:" + nginx130ModernPort,
-	"127.0.0.1:" + nginx130PQCPort,
-	"127.0.0.1:" + nginx130HTTPPort,
-	"127.0.0.1:" + nginx130DHEPort,
-	"127.0.0.1:" + nginx130DHEChainPort,
-	"127.0.0.1:" + nginx130ExpiredPort,
-	"127.0.0.1:" + nginx130AIAPort,
-	"127.0.0.1:" + nginx129TLS12DHEPort,
-	"127.0.0.1:" + nginx129TLS11DHEPort,
-	"127.0.0.1:" + nginx129TLS10DHEPort,
-	"127.0.0.1:" + postfixPort25,
-	"127.0.0.1:" + postfixPort587,
-	"127.0.0.1:" + mariadbPort,
+type serviceProbe struct {
+	addr    string
+	timeout time.Duration
+	wait    func(addr string, timeout time.Duration) error
+}
+
+var serviceProbes = []serviceProbe{
+	{addr: "127.0.0.1:" + nginx130ModernPort, timeout: 30 * time.Second, wait: waitForTCP},
+	{addr: "127.0.0.1:" + nginx130PQCPort, timeout: 30 * time.Second, wait: waitForTCP},
+	{addr: "127.0.0.1:" + nginx130HTTPPort, timeout: 30 * time.Second, wait: waitForTCP},
+	{addr: "127.0.0.1:" + nginx130DHEPort, timeout: 30 * time.Second, wait: waitForTCP},
+	{addr: "127.0.0.1:" + nginx130DHEChainPort, timeout: 30 * time.Second, wait: waitForTCP},
+	{addr: "127.0.0.1:" + nginx130ExpiredPort, timeout: 30 * time.Second, wait: waitForTCP},
+	{addr: "127.0.0.1:" + nginx130AIAPort, timeout: 30 * time.Second, wait: waitForTCP},
+	{addr: "127.0.0.1:" + nginx129TLS12DHEPort, timeout: 30 * time.Second, wait: waitForTCP},
+	{addr: "127.0.0.1:" + nginx129TLS11DHEPort, timeout: 30 * time.Second, wait: waitForTCP},
+	{addr: "127.0.0.1:" + nginx129TLS10DHEPort, timeout: 30 * time.Second, wait: waitForTCP},
+	{addr: "127.0.0.1:" + postfixPort25, timeout: 30 * time.Second, wait: waitForSMTPBanner},
+	{addr: "127.0.0.1:" + postfixPort587, timeout: 30 * time.Second, wait: waitForSMTPBanner},
+	{addr: "127.0.0.1:" + mariadbPort, timeout: 45 * time.Second, wait: waitForMySQLGreeting},
+}
+
+var (
+	composeDir  string
+	composeFile string
+	cleanupOnce sync.Once
+)
+
+func initComposePaths() error {
+	dir, err := integrationTestDir()
+	if err != nil {
+		return err
+	}
+
+	composeDir = dir
+	composeFile = filepath.Join(dir, "docker-compose.yml")
+
+	return nil
 }
 
 func runDockerCompose(args ...string) error {
-	cmd := exec.Command("docker", append([]string{"compose"}, args...)...)
+	cmdArgs := append([]string{"compose", "-f", composeFile}, args...)
+	cmd := exec.Command("docker", cmdArgs...)
+	cmd.Dir = composeDir
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
@@ -51,35 +81,53 @@ func runDockerCompose(args ...string) error {
 }
 
 func cleanupDockerCompose() {
-	fmt.Println("=== Integration Tests Teardown: Stopping Docker Compose ===")
-	_ = runDockerCompose("down")
+	cleanupOnce.Do(func() {
+		fmt.Println("=== Integration Tests Teardown: Stopping Docker Compose ===")
+		_ = runDockerCompose("down")
+	})
 }
 
 // TestMain manages the lifecycle of docker compose services for integration tests.
 func TestMain(m *testing.M) {
+	if err := initComposePaths(); err != nil {
+		fmt.Printf("Failed to resolve Docker Compose paths: %v\n", err)
+		os.Exit(1)
+	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+
+	go func() {
+		sig := <-sigCh
+		fmt.Printf("\nReceived signal %s; stopping Docker Compose...\n", sig)
+		cleanupDockerCompose()
+		os.Exit(130)
+	}()
+
 	fmt.Println("=== Integration Tests Setup: Starting Docker Compose ===")
 
 	if err := runDockerCompose("up", "-d"); err != nil {
 		fmt.Printf("Failed to start docker compose services: %v\n", err)
 		cleanupDockerCompose()
+		signal.Stop(sigCh)
 		os.Exit(1)
 	}
 
-	fmt.Println("Waiting for all service ports to become ready...")
+	fmt.Println("Waiting for all services to become ready...")
 
-	for _, addr := range allAddrs {
-		if err := waitForServer(addr, 30*time.Second); err != nil {
-			fmt.Printf("Service at %s failed to become ready: %v\n", addr, err)
+	for _, svc := range serviceProbes {
+		if err := svc.wait(svc.addr, svc.timeout); err != nil {
+			fmt.Printf("Service at %s failed to become ready: %v\n", svc.addr, err)
 			cleanupDockerCompose()
+			signal.Stop(sigCh)
 			os.Exit(1)
 		}
 	}
 
-	// Allow MariaDB and Postfix brief warm-up time after their TCP sockets bind.
-	time.Sleep(3 * time.Second)
 	fmt.Println("All services are ready!")
 
 	code := m.Run()
 	cleanupDockerCompose()
+	signal.Stop(sigCh)
 	os.Exit(code)
 }
