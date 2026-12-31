@@ -1,6 +1,6 @@
 github.com/jsandas/starttls-go v1.1.0 h1:NtXK4aUjLsGYjCvo6YMq3qCI/Iqu+FqrXXoWICgxdlo=
 github.com/jsandas/starttls-go v1.1.0/go.mod h1:8rDGnKnQzjlklSUrFapPjIruWb32Zi6Mq7sZrJ3XKHs=
-github.com/jsandas/tls-simulator v1.2.1 h1:hO+X29Xcu4k7yAFKWGVOT3HpbgONluLxZJnwin2JWPs=
-github.com/jsandas/tls-simulator v1.2.1/go.mod h1:7LWKonHuiTXygUCSfYlshHQYRwMxFQ9657KKk6cuavY=
+github.com/jsandas/tls-simulator v1.4.0 h1:99Ed4iTq4+XSDnha7UKhNJTSIbU0vOgA+svpJpvOLdk=
+github.com/jsandas/tls-simulator v1.4.0/go.mod h1:FMCTZvVjg4vr3r8F8ARW6xFBrBtuJICQNgKp6wiEpzQ=
 golang.org/x/crypto v0.62.0 h1:fnfBGeDTM7ALeYoo88VbAksoKfWscObCOiUvImAbwZo=
 golang.org/x/crypto v0.62.0/go.mod h1:qywgRrkk8CUzHAezvsBJWGQjrBXHTAgebh8POubonFg=

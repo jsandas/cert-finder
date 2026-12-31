@@ -18,13 +18,27 @@ import (
 
 	"github.com/jsandas/starttls-go/starttls"
 	"github.com/jsandas/tls-simulator/ftls"
+	"github.com/jsandas/tls-simulator/simulator"
 )
 
-var classicalCurvePreferences = []tls.CurveID{
-	tls.X25519,
-	tls.CurveP256,
-	tls.CurveP384,
-	tls.CurveP521,
+var (
+	classicalCurvePreferences = []tls.CurveID{
+		tls.X25519,
+		tls.CurveP256,
+		tls.CurveP384,
+		tls.CurveP521,
+	}
+	simulatorFallbackVersions = []uint16{
+		ftls.VersionTLS12,
+		ftls.VersionTLS11,
+		ftls.VersionTLS10,
+	}
+)
+
+type tlsHandshakeResult struct {
+	version          int
+	cipherSuite      uint16
+	peerCertificates []*x509.Certificate
 }
 
 type Scanner struct {
@@ -120,6 +134,11 @@ func NewTestScanner(host, port string) *Scanner {
 }
 
 // CheckHost scans a host for TLS certificate information.
+// Each handshake stage (primary crypto/tls, classical-curve fallback when
+// CurvePreferences is unset, and tls-simulator fallback on negotiation failure)
+// receives its own Timeout budget, so worst-case handshake duration can be up
+// to 3x Timeout (2x when CurvePreferences is set); pass a context with a
+// deadline to cap total scan duration.
 func (s *Scanner) CheckHost(ctx context.Context) error {
 	log.Printf("Starting scanner on port %s", s.Port)
 
@@ -130,20 +149,20 @@ func (s *Scanner) CheckHost(ctx context.Context) error {
 		handshakeTimeout = 30 * time.Second
 	}
 
-	state, err := s.fetchTLSStateWithFallback(ctx, handshakeTimeout)
+	result, err := s.fetchTLSStateWithFallback(ctx, handshakeTimeout)
 	if err != nil {
 		return err
 	}
 
-	if len(state.PeerCertificates) == 0 {
+	if len(result.peerCertificates) == 0 {
 		return errors.New("TLS handshake succeeded without peer certificates")
 	}
 
-	s.Version = ftls.ProtocolToName[int(state.Version)]
-	s.Cipher = ftls.CipherToName[state.CipherSuite]
+	s.Version = ftls.ProtocolToName[result.version]
+	s.Cipher = ftls.CipherToName[result.cipherSuite]
 
 	s.EntityCertificate = CertificateInfo{
-		Certificate: state.PeerCertificates[0],
+		Certificate: result.peerCertificates[0],
 	}
 
 	err = s.EntityCertificate.processWithOptions(ctx, CheckOptions{
@@ -151,20 +170,20 @@ func (s *Scanner) CheckHost(ctx context.Context) error {
 		HTTPClient:        s.HTTPClient,
 		Timeout:           s.Timeout,
 		RootCAs:           s.RootCAs,
-		Intermediates:     buildIntermediatePool(state.PeerCertificates, state.PeerCertificates[0]),
+		Intermediates:     buildIntermediatePool(result.peerCertificates, result.peerCertificates[0]),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to process certificate: %w", err)
 	}
 
-	hash, err := certificateSha256(state.PeerCertificates[0])
+	hash, err := certificateSha256(result.peerCertificates[0])
 	if err != nil {
 		return fmt.Errorf("failed to compute fingerprint: %w", err)
 	}
 
 	s.EntityCertificate.Fingerprint = hash
 
-	for _, cert := range state.PeerCertificates[1:] {
+	for _, cert := range result.peerCertificates[1:] {
 		chainCert := CertificateInfo{
 			Certificate: cert,
 		}
@@ -174,7 +193,7 @@ func (s *Scanner) CheckHost(ctx context.Context) error {
 			HTTPClient:        s.HTTPClient,
 			Timeout:           s.Timeout,
 			RootCAs:           s.RootCAs,
-			Intermediates:     buildIntermediatePool(state.PeerCertificates, cert),
+			Intermediates:     buildIntermediatePool(result.peerCertificates, cert),
 		})
 		if err != nil {
 			return fmt.Errorf("failed to process chain certificate: %w", err)
@@ -220,32 +239,107 @@ func (s *Scanner) CheckPath(ctx context.Context) error {
 	return nil
 }
 
-// fetchTLSStateWithFallback runs a TLS handshake with s.CurvePreferences and,
-// when appropriate, retries once on a fresh connection using classical curves.
+// fetchTLSStateWithFallback runs a TLS handshake with s.CurvePreferences,
+// retries once with classical curves when appropriate, and finally falls back
+// to tls-simulator when negotiation fails for ciphers or versions unsupported
+// by Go's crypto/tls.
+//
+// Each stage (crypto/tls primary, crypto/tls classical fallback, and the
+// tls-simulator stage) receives its own timeout budget so earlier stages do not
+// consume the budget of later stages (worst case 3x timeout, or 2x when
+// CurvePreferences is explicitly set). All simulator protocol version
+// step-downs share a single timeout budget.
 func (s *Scanner) fetchTLSStateWithFallback(
 	ctx context.Context,
 	timeout time.Duration,
-) (tls.ConnectionState, error) {
-	state, handshakeErr, err := s.fetchTLSState(ctx, timeout, s.CurvePreferences)
-	if err == nil {
-		return state, nil
+) (tlsHandshakeResult, error) {
+	result, handshakeErr, lastErr := s.fetchTLSState(ctx, timeout, s.CurvePreferences)
+	if lastErr == nil {
+		return result, nil
 	}
 
-	if !handshakeErr || len(s.CurvePreferences) > 0 || ctx.Err() != nil {
-		return tls.ConnectionState{}, err
+	var recErr tls.RecordHeaderError
+	if !handshakeErr || ctx.Err() != nil || errors.As(lastErr, &recErr) {
+		return tlsHandshakeResult{}, lastErr
+	}
+
+	if len(s.CurvePreferences) == 0 {
+		result, handshakeErr, lastErr = s.fetchTLSState(ctx, timeout, classicalCurvePreferences)
+		if lastErr == nil {
+			return result, nil
+		}
+
+		if !handshakeErr || ctx.Err() != nil || errors.As(lastErr, &recErr) {
+			return tlsHandshakeResult{}, lastErr
+		}
+	}
+
+	if !shouldFallbackToSimulator(lastErr) {
+		return tlsHandshakeResult{}, lastErr
+	}
+
+	simResult, simErr := s.fetchTLSStateWithSimulator(ctx, timeout)
+	if simErr == nil {
+		return simResult, nil
+	}
+
+	if ctx.Err() != nil {
+		return tlsHandshakeResult{}, simErr
+	}
+
+	return tlsHandshakeResult{}, fmt.Errorf("%w (simulator fallback failed: %w)", lastErr, simErr)
+}
+
+// shouldFallbackToSimulator reports whether a crypto/tls handshake error indicates
+// a cipher or protocol version negotiation failure that tls-simulator may handle.
+//
+// String matching is required because on TCP connections Go's crypto/tls wraps
+// remote TLS alerts in *net.OpError{Op: "remote error", Err: alert(code)} where
+// alert is unexported; the exported tls.AlertError type is only used for QUIC.
+func shouldFallbackToSimulator(err error) bool {
+	if err == nil {
+		return false
 	}
 
 	var recErr tls.RecordHeaderError
 	if errors.As(err, &recErr) {
-		return tls.ConnectionState{}, err
+		return false
 	}
 
-	state, _, err = s.fetchTLSState(ctx, timeout, classicalCurvePreferences)
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "remote error" && opErr.Err != nil {
+		alertMsg := opErr.Err.Error()
+
+		return strings.Contains(alertMsg, "handshake failure") ||
+			strings.Contains(alertMsg, "protocol version") ||
+			strings.Contains(alertMsg, "insufficient security")
+	}
+
+	msg := err.Error()
+
+	return strings.Contains(msg, "tls: server selected unsupported protocol version") ||
+		strings.Contains(msg, "tls: server chose an unconfigured cipher suite")
+}
+
+// dialAndStartTLS opens a TCP connection to the target host and optionally
+// performs STARTTLS negotiation.
+func (s *Scanner) dialAndStartTLS(ctx context.Context) (net.Conn, error) {
+	dialer := &net.Dialer{}
+
+	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(s.Host, s.Port))
 	if err != nil {
-		return tls.ConnectionState{}, err
+		return nil, fmt.Errorf("failed to connect: %w", err)
 	}
 
-	return state, nil
+	if !s.skipStartTLS {
+		err = starttls.StartTLS(ctx, conn, s.Port)
+		if err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("STARTTLS failed: %w", err)
+		}
+	}
+
+	return conn, nil
 }
 
 // fetchTLSState dials the target host, optionally performs STARTTLS, runs a TLS
@@ -255,24 +349,15 @@ func (s *Scanner) fetchTLSState(
 	ctx context.Context,
 	timeout time.Duration,
 	curvePrefs []tls.CurveID,
-) (tls.ConnectionState, bool, error) {
+) (tlsHandshakeResult, bool, error) {
 	attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	dialer := &net.Dialer{}
-
-	conn, err := dialer.DialContext(attemptCtx, "tcp", net.JoinHostPort(s.Host, s.Port))
+	conn, err := s.dialAndStartTLS(attemptCtx)
 	if err != nil {
-		return tls.ConnectionState{}, false, fmt.Errorf("failed to connect: %w", err)
+		return tlsHandshakeResult{}, false, err
 	}
-	defer conn.Close()
-
-	if !s.skipStartTLS {
-		err = starttls.StartTLS(attemptCtx, conn, s.Port)
-		if err != nil {
-			return tls.ConnectionState{}, false, fmt.Errorf("STARTTLS failed: %w", err)
-		}
-	}
+	defer func() { _ = conn.Close() }()
 
 	tlsConfig := &tls.Config{
 		ServerName:         s.Host,
@@ -286,11 +371,92 @@ func (s *Scanner) fetchTLSState(
 
 	err = tlsConn.HandshakeContext(attemptCtx)
 	if err != nil {
-		return tls.ConnectionState{}, true, fmt.Errorf("TLS handshake failed: %w", err)
+		return tlsHandshakeResult{}, true, fmt.Errorf("TLS handshake failed: %w", err)
 	}
-	defer tlsConn.Close()
+	defer func() { _ = tlsConn.Close() }()
 
-	return tlsConn.ConnectionState(), false, nil
+	state := tlsConn.ConnectionState()
+
+	return tlsHandshakeResult{
+		version:          int(state.Version),
+		cipherSuite:      state.CipherSuite,
+		peerCertificates: state.PeerCertificates,
+	}, false, nil
+}
+
+// fetchTLSStateWithSimulator probes the host using tls-simulator's DHE-capable
+// cipher list, stepping down legacy protocol versions on protocol_version alerts
+// within a single shared timeout budget.
+func (s *Scanner) fetchTLSStateWithSimulator(
+	ctx context.Context,
+	timeout time.Duration,
+) (tlsHandshakeResult, error) {
+	simCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var lastErr error
+
+	for _, version := range simulatorFallbackVersions {
+		result, err := s.fetchTLSStateWithSimulatorVersion(simCtx, version)
+		if err == nil {
+			return result, nil
+		}
+
+		lastErr = err
+
+		if simCtx.Err() != nil || !strings.Contains(err.Error(), "TLS alert: protocol_version") {
+			return tlsHandshakeResult{}, err
+		}
+	}
+
+	return tlsHandshakeResult{}, lastErr
+}
+
+func (s *Scanner) fetchTLSStateWithSimulatorVersion(
+	ctx context.Context,
+	protocolVersion uint16,
+) (tlsHandshakeResult, error) {
+	conn, err := s.dialAndStartTLS(ctx)
+	if err != nil {
+		return tlsHandshakeResult{}, err
+	}
+	defer func() { _ = conn.Close() }()
+
+	serverName := s.Host
+	if net.ParseIP(serverName) != nil {
+		serverName = ""
+	}
+
+	res, err := simulator.PerformTLSHandshakeOnConn(ctx, conn, simulator.HandshakeOptions{
+		ProtocolVersion: protocolVersion,
+		CipherSuites:    ftls.DefaultCipherSuitesForSimulator,
+		ServerName:      serverName,
+	})
+	if err != nil {
+		return tlsHandshakeResult{}, err
+	}
+
+	if len(res.RawCertificates) > 0 && len(res.Certificates) != len(res.RawCertificates) {
+		if res.Error != nil {
+			return tlsHandshakeResult{}, fmt.Errorf("incomplete peer certificate chain parsed: %w", res.Error)
+		}
+
+		return tlsHandshakeResult{}, errors.New("incomplete peer certificate chain parsed")
+	}
+
+	if len(res.Certificates) == 0 {
+		if res.Error != nil {
+			return tlsHandshakeResult{}, fmt.Errorf("TLS handshake succeeded without peer certificates: %w", res.Error)
+		}
+
+		return tlsHandshakeResult{}, errors.New("TLS handshake succeeded without peer certificates")
+	}
+
+	return tlsHandshakeResult{
+		version:          res.Protocol,
+		cipherSuite:      res.Cipher,
+		peerCertificates: res.Certificates,
+	}, nil
 }
 
 // processCertFile processes parsed certificates from a single file and appends
